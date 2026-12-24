@@ -48,12 +48,12 @@ def setup_device():
     return device
 
 # ================== UNIFIED FINAL EVALUATION ==================
+# ================== UNIFIED FINAL EVALUATION ==================
 def final_evaluation_unified(model, test_loader, device, save_dir, model_names, args):
   
     model.eval()
     
-    test_dataset = test_loader.dataset          # این TransformSubset است
-    
+    test_dataset = test_loader.dataset
     num_samples = len(test_dataset)
     
     lines = []
@@ -70,17 +70,18 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     all_y_score = []
     all_y_pred = []
     all_model_weights = []
-    all_individual_correct = []   # <-- جدید: برای تحلیل داور
+    all_mean_memberships = []      # میانگین h_ik برای هر مدل
+    all_contributions = []         # Δ_i = LOO contribution
+    all_individual_correct = []    # فقط برای مدل‌های واقعاً اجرا شده
 
     print(f"\nRunning Unified Final Evaluation on {num_samples} samples...")
     
+    bce_none = nn.BCEWithLogitsLoss(reduction='none')
+
     with torch.no_grad():
         for i in tqdm(range(num_samples), desc="Final Eval"):
             try:
-                # خواندن از TransformSubset → ترنسفورم val_test درست اعمال می‌شود
                 image, label = test_dataset[i]
-                
-                # گرفتن مسیر فایل برای لاگ
                 original_idx = test_dataset.indices[i]
                 path, _ = get_sample_info(test_dataset.dataset, original_idx)
             except Exception as e:
@@ -89,36 +90,73 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
 
             image = image.unsqueeze(0).to(device)
             label_int = int(label)
-            
-            # پیش‌بینی مدل با دریافت جزئیات وزن‌ها + خروجی تک‌تک مدل‌ها
-            output, final_weights, _, individual_outputs = model(image, return_details=True)
-            
-            # محاسبه احتمال (Score) و کلاس پیش‌بینی شده
-            prob = torch.sigmoid(output.squeeze()).item()
-            
-            # ذخیره وزن هر مدل
-            all_model_weights.append(final_weights.squeeze(0).cpu().numpy())
+            label_t = torch.tensor([float(label_int)], device=device)
 
-            # ----- جدید: correctness هر مدل فردی -----
-            # individual_outputs shape: (1, N, 1)
-            ind_logits = individual_outputs.squeeze()          # (N,)
-            ind_preds = (ind_logits > 0).long().cpu().numpy()  # threshold در فضای logit
-            ind_correct = (ind_preds == label_int).astype(float)
-            all_individual_correct.append(ind_correct)
-            # ----------------------------------------
+            # خروجی کامل مدل
+            output, final_weights, memberships, individual_outputs = model(image, return_details=True)
             
+            # احتمال و پیش‌بینی انسمبل
+            prob = torch.sigmoid(output.squeeze()).item()
             pred_int = int(prob > 0.5)
-            
-            # ذخیره برای ROC و JSON
+
+            # ذخیره وزن نهایی
+            w = final_weights.squeeze(0).cpu().numpy()          # (N,)
+            all_model_weights.append(w)
+
+            # میانگین membership هر مدل  \(\bar{h}_i\)
+            # memberships shape: (1, N, K)
+            mean_h = memberships.squeeze(0).mean(dim=1).cpu().numpy()  # (N,)
+            all_mean_memberships.append(mean_h)
+
+            # -------------------------------------------------------
+            # Leave-One-Model-Out Contribution (Δ_i)
+            # -------------------------------------------------------
+            # individual_outputs: (1, N, 1)
+            logits = individual_outputs.squeeze()               # (N,)
+            active = (final_weights.squeeze(0) > 1e-4)          # مدل‌هایی که واقعاً اجرا شده‌اند
+
+            # loss انسمبل اصلی
+            ensemble_loss = bce_none(output.squeeze(), label_t).item()
+
+            deltas = np.zeros(len(model_names), dtype=np.float32)
+            ind_correct = np.full(len(model_names), np.nan)     # فقط برای مدل‌های فعال مقدار می‌گیرد
+
+            for j in range(len(model_names)):
+                if not active[j]:
+                    # مدل mask شده → contribution تعریف‌شده نیست
+                    deltas[j] = np.nan
+                    continue
+
+                # correctness فردی (فقط مدل‌های فعال)
+                ind_pred = 1 if logits[j].item() > 0 else 0
+                ind_correct[j] = 1.0 if ind_pred == label_int else 0.0
+
+                # ساخت وزن بدون مدل j
+                w_loo = final_weights.squeeze(0).clone()
+                w_loo[j] = 0.0
+                if w_loo.sum() < 1e-8:
+                    # فقط همین مدل فعال بوده → حذف آن یعنی پیش‌بینی صفر
+                    y_loo = torch.tensor([0.0], device=device)
+                else:
+                    w_loo = w_loo / w_loo.sum()
+                    y_loo = (w_loo * logits).sum().unsqueeze(0)
+
+                loss_loo = bce_none(y_loo, label_t).item()
+                deltas[j] = loss_loo - ensemble_loss          # >0 یعنی مدل j مفید بوده
+
+            all_contributions.append(deltas)
+            all_individual_correct.append(ind_correct)
+
+            # ذخیره برای ROC
             all_y_true.append(label_int)
             all_y_score.append(prob)
             all_y_pred.append(pred_int)
             
-            # محاسبه ماتریس آشفتگی (Real=1, Fake=0)
-            if label_int == 1:          # Real
+            # Confusion matrix
+            if label_int == 1:
                 if pred_int == 1: TP += 1
                 else: FN += 1
-            else:                       # Fake
+            else:
                 if pred_int == 1: FP += 1
                 else: TN += 1
             
@@ -133,51 +171,38 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     correct_count = TP + TN
     acc = 100.0 * correct_count / total_samples if total_samples > 0 else 0.0
     
-    # محاسبه معیارهای عملکرد
+    # معیارهای عملکرد (بدون تغییر)
     precision_real = TP / (TP + FP) if (TP + FP) > 0 else 0
     recall_real    = TP / (TP + FN) if (TP + FN) > 0 else 0
     f1_real        = 2 * precision_real * recall_real / (precision_real + recall_real) if (precision_real + recall_real) > 0 else 0
 
-# Fake class (Negative class = 0)
     precision_fake = TN / (TN + FN) if (TN + FN) > 0 else 0
     recall_fake    = TN / (TN + FP) if (TN + FP) > 0 else 0
     f1_fake        = 2 * precision_fake * recall_fake / (precision_fake + recall_fake) if (precision_fake + recall_fake) > 0 else 0
 
-# Macro averages
     macro_precision = (precision_real + precision_fake) / 2
     macro_recall    = (recall_real + recall_fake) / 2
     macro_f1        = (f1_real + f1_fake) / 2
-
-# Balanced Accuracy
     balanced_acc = ((recall_real + recall_fake) / 2) * 100
 
-    # ================== Confusion Matrix Plot ==================
-    cm = np.array([[TN, FP],
-               [FN, TP]])
-
+    # Confusion Matrix Plot (بدون تغییر)
+    cm = np.array([[TN, FP], [FN, TP]])
     plt.figure(figsize=(8, 6))
-    sns.heatmap(
-        cm,
-        annot=True,
-        fmt='d',
-        cmap='Blues',
-        xticklabels=['Predicted Fake', 'Predicted Real'],
-        yticklabels=['Actual Fake', 'Actual Real'],
-        cbar=True,
-        annot_kws={"size": 16}
-    )
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                xticklabels=['Predicted Fake', 'Predicted Real'],
+                yticklabels=['Actual Fake', 'Actual Real'],
+                cbar=True, annot_kws={"size": 16})
     plt.title(f'Confusion Matrix\nAccuracy: {acc:.2f}% | Balanced Acc: {balanced_acc:.2f}% | Macro-F1: {macro_f1:.4f}',
-          fontsize=13, fontweight='bold')
+              fontsize=13, fontweight='bold')
     plt.ylabel('True Label', fontsize=12)
     plt.xlabel('Predicted Label', fontsize=12)
     plt.tight_layout()
-    
     cm_path = os.path.join(save_dir, 'confusion_matrix.png')
     plt.savefig(cm_path, dpi=300, bbox_inches='tight')
     plt.close()
     print(f"✅ Confusion Matrix saved to: {cm_path}")
     
-    # ================== چاپ نتایج نهایی ==================
+    # چاپ نتایج نهایی (بدون تغییر)
     print(f"\n{'='*70}")
     print("FINAL RESULTS")
     print(f"{'='*70}")
@@ -195,6 +220,7 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     print(f"Incorrect Predictions: {total_samples - correct_count} ({100 - acc:.2f}%)")
     print("="*70)
 
+    # ================== MODEL ACTIVATION STATISTICS (بدون تغییر) ==================
     if len(all_model_weights) > 0:
         weights_np = np.array(all_model_weights)
         
@@ -257,73 +283,94 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
         print(f"Model activation stats saved: {activation_json_path}")
 
         # ============================================================
-        # ===== جدید: تحلیل تجربی رابطه وزن با correctness مدل‌ها =====
-        # (برای پاسخ به داور)
+        # ===== تحلیل اصلی برای داور: LOO Contribution =====
         # ============================================================
-        if len(all_individual_correct) > 0:
-            correct_np = np.array(all_individual_correct)   # (num_samples, N)
+        contributions_np = np.array(all_contributions)       # (S, N)
+        mean_memberships_np = np.array(all_mean_memberships) # (S, N)
+        correct_np = np.array(all_individual_correct)        # (S, N)  با NaN برای مدل‌های mask
 
-            print(f"\n{'='*80}")
-            print("EMPIRICAL ANALYSIS: Final Weight vs. Individual Model Correctness")
-            print("(for reviewer response)")
-            print(f"{'='*80}")
+        print(f"\n{'='*90}")
+        print("EMPIRICAL ANALYSIS FOR REVIEWER: Membership / Weight vs. LOO Contribution")
+        print("Δ_i = L(y without model i) - L(y)   > 0 means model i reduced ensemble error")
+        print(f"{'='*90}")
 
-            analysis_results = {"models": {}}
+        analysis = {"models": {}}
 
-            print(f"\n{'Model':<30} {'Mean W (Correct)':>18} {'Mean W (Incorrect)':>20} "
-                  f"{'Δ':>10} {'Pearson r':>12} {'Spearman ρ':>12}")
-            print("-" * 110)
+        print(f"\n{'Model':<28} {'Mean Δ (active)':>15} {'Corr(w, Δ)':>12} {'Corr(h̄, Δ)':>12} "
+              f"{'Mean w|Δ>0':>12} {'Mean w|Δ≤0':>12}")
+        print("-" * 100)
 
-            for i, name in enumerate(model_names):
-                w = weights_np[:, i]
-                c = correct_np[:, i]
+        for j, name in enumerate(model_names):
+            delta = contributions_np[:, j]
+            w = weights_np[:, j]
+            hbar = mean_memberships_np[:, j]
 
-                mean_w_correct   = float(w[c == 1].mean()) if (c == 1).sum() > 0 else float("nan")
-                mean_w_incorrect = float(w[c == 0].mean()) if (c == 0).sum() > 0 else float("nan")
-                delta = mean_w_correct - mean_w_incorrect
+            # فقط نمونه‌هایی که مدل واقعاً فعال بوده
+            valid = ~np.isnan(delta)
+            if valid.sum() < 10:
+                print(f"{name:<28} (too few active samples)")
+                continue
 
-                if c.std() > 0 and w.std() > 0:
-                    pearson_r, _ = pearsonr(w, c)
-                    spearman_rho, _ = spearmanr(w, c)
-                else:
-                    pearson_r = spearman_rho = float("nan")
+            d_valid = delta[valid]
+            w_valid = w[valid]
+            h_valid = hbar[valid]
 
-                print(f"{name:<30} {mean_w_correct:18.4f} {mean_w_incorrect:20.4f} "
-                      f"{delta:10.4f} {pearson_r:12.4f} {spearman_rho:12.4f}")
+            mean_delta = float(d_valid.mean())
 
-                analysis_results["models"][name] = {
-                    "mean_weight_when_correct": mean_w_correct,
-                    "mean_weight_when_incorrect": mean_w_incorrect,
-                    "delta": delta,
-                    "pearson_r": float(pearson_r),
-                    "spearman_rho": float(spearman_rho),
-                    "num_correct": int((c == 1).sum()),
-                    "num_incorrect": int((c == 0).sum())
-                }
+            # همبستگی‌ها
+            if d_valid.std() > 1e-8 and w_valid.std() > 1e-8:
+                corr_w, _ = pearsonr(w_valid, d_valid)
+            else:
+                corr_w = float("nan")
 
-            # ذخیره نتایج
-            analysis_json_path = os.path.join(save_dir, "weight_correctness_analysis.json")
-            with open(analysis_json_path, 'w', encoding='utf-8') as f:
-                json.dump(analysis_results, f, indent=2, ensure_ascii=False)
-            print(f"\n✅ Weight-correctness analysis saved to: {analysis_json_path}")
+            if d_valid.std() > 1e-8 and h_valid.std() > 1e-8:
+                corr_h, _ = pearsonr(h_valid, d_valid)
+            else:
+                corr_h = float("nan")
 
-            # نسخه متنی تمیز برای کپی مستقیم در پاسخ داور
-            txt_path = os.path.join(save_dir, "weight_correctness_summary.txt")
-            with open(txt_path, 'w', encoding='utf-8') as f:
-                f.write("Empirical relationship between HFDE final weights and individual model correctness\n")
-                f.write("="*80 + "\n\n")
-                f.write(f"{'Model':<30} {'Mean W (Correct)':>18} {'Mean W (Incorrect)':>20} "
-                        f"{'Δ':>10} {'Pearson r':>12} {'Spearman ρ':>12}\n")
-                f.write("-"*110 + "\n")
-                for name, m in analysis_results["models"].items():
-                    f.write(f"{name:<30} {m['mean_weight_when_correct']:18.4f} "
-                            f"{m['mean_weight_when_incorrect']:20.4f} {m['delta']:10.4f} "
-                            f"{m['pearson_r']:12.4f} {m['spearman_rho']:12.4f}\n")
-            print(f"✅ Text summary for reviewer response saved to: {txt_path}")
-            print(f"{'='*80}\n")
+            # میانگین وزن وقتی مدل مفید بوده در مقابل وقتی مفید نبوده
+            mean_w_pos = float(w_valid[d_valid > 0].mean()) if (d_valid > 0).sum() > 0 else float("nan")
+            mean_w_neg = float(w_valid[d_valid <= 0].mean()) if (d_valid <= 0).sum() > 0 else float("nan")
 
+            print(f"{name:<28} {mean_delta:15.5f} {corr_w:12.4f} {corr_h:12.4f} "
+                  f"{mean_w_pos:12.4f} {mean_w_neg:12.4f}")
+
+            analysis["models"][name] = {
+                "mean_delta_active": mean_delta,
+                "corr_weight_vs_delta": float(corr_w),
+                "corr_mean_membership_vs_delta": float(corr_h),
+                "mean_weight_when_helpful": mean_w_pos,
+                "mean_weight_when_not_helpful": mean_w_neg,
+                "num_active_samples": int(valid.sum()),
+                "pct_helpful": float((d_valid > 0).mean() * 100)
+            }
+
+        # ذخیره
+        analysis_path = os.path.join(save_dir, "loo_contribution_analysis.json")
+        with open(analysis_path, 'w', encoding='utf-8') as f:
+            json.dump(analysis, f, indent=2, ensure_ascii=False)
+        print(f"\n✅ LOO contribution analysis saved to: {analysis_path}")
+
+        # نسخه متنی تمیز برای پاسخ داور
+        txt_path = os.path.join(save_dir, "loo_contribution_summary.txt")
+        with open(txt_path, 'w', encoding='utf-8') as f:
+            f.write("Leave-One-Model-Out Contribution Analysis (for reviewer)\n")
+            f.write("Δ_i = L(ensemble without model i) - L(ensemble)\n")
+            f.write("Positive Δ means the model reduced the ensemble prediction error.\n\n")
+            f.write(f"{'Model':<28} {'Mean Δ':>12} {'Corr(w,Δ)':>12} {'Corr(h̄,Δ)':>12} "
+                    f"{'Mean w|Δ>0':>12} {'Mean w|Δ≤0':>12}\n")
+            f.write("-"*100 + "\n")
+            for name, m in analysis["models"].items():
+                f.write(f"{name:<28} {m['mean_delta_active']:12.5f} "
+                        f"{m['corr_weight_vs_delta']:12.4f} "
+                        f"{m['corr_mean_membership_vs_delta']:12.4f} "
+                        f"{m['mean_weight_when_helpful']:12.4f} "
+                        f"{m['mean_weight_when_not_helpful']:12.4f}\n")
+        print(f"✅ Clean summary for reviewer response saved to: {txt_path}")
+        print(f"{'='*90}\n")
+
+    # بقیه کد (prediction_log، ROC، visualizations) دقیقاً مثل قبل باقی می‌ماند
     output_str = []
-
     output_str.append("-" * 100)
     output_str.append("SUMMARY STATISTICS:")
     output_str.append("-" * 100)
@@ -351,17 +398,12 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
         f.write("\n".join(output_str))
     print(f"✅ Prediction log saved to: {log_path}")
 
-    # ────────────────────────────────────────────────────────────────
-    #                ذخیره داده‌های ROC (JSON & TXT)
-    # ────────────────────────────────────────────────────────────────
+    # ROC
     print("\nCollecting ROC data (y_true & y_score) ...")
-    
-    # تبدیل به آرایه نامپای
     y_true_np = np.array(all_y_true)
     y_score_np = np.array(all_y_score)
     y_pred_np = np.array(all_y_pred)
 
-    # 1. ذخیره در JSON
     roc_json_path = os.path.join(save_dir, "roc_data_test.json")
     roc_data_json = {
         "metadata": {
@@ -380,7 +422,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
         json.dump(roc_data_json, f, indent=2, ensure_ascii=False)
     print(f"ROC data saved (JSON): {roc_json_path}")
 
-    # 2. ذخیره در TXT
     roc_txt_path = os.path.join(save_dir, "roc_data_test.txt")
     with open(roc_txt_path, 'w', encoding='utf-8') as f:
         f.write("y_true\ty_score\ty_pred\n")
@@ -388,7 +429,7 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             f.write(f"{int(t)}\t{s:.6f}\t{int(p)}\n")
     print(f"ROC data saved (TXT):  {roc_txt_path}")
 
-    # ویژوالایزیشن
+    # Visualizations
     vis_dir = os.path.join(save_dir, 'visualizations')
     generate_visualizations(
         model, test_loader, device, vis_dir, model_names,
