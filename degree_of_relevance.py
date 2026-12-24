@@ -47,25 +47,7 @@ def setup_device():
 
 # ================== UNIFIED FINAL EVALUATION ==================
 def final_evaluation_unified(model, test_loader, device, save_dir, model_names, args):
-    """Drop-in replacement for final_evaluation_unified.
 
-    Evaluates the ensemble and tests, for every base model separately, the
-    association between each membership h_ik and that model's LOO contribution.
-
-    Primary analysis:
-        delta_i = BCE(logit_without_active_model_i, y) - BCE(full_ensemble_logit, y)
-        Positive delta_i means removing model i increases the loss; hence the
-        active model was helpful under the current ensemble configuration.
-
-    For each model i, Spearman correlations are computed between delta_i and:
-        - each individual membership h_i1, h_i2, ..., h_iK;
-        - the alpha-weighted membership score q_i = sum_k alpha_k * h_ik.
-
-    Bootstrap confidence intervals resample test images within each model.
-    Holm correction is applied to the p-values of all individual h_ik tests.
-    LOI, pooled correlations, and top-1 agreement are intentionally omitted
-    because they are not necessary for the reviewer's specific question.
-    """
     import os
     import csv
     import json
@@ -75,55 +57,35 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     import matplotlib.pyplot as plt
     import seaborn as sns
     from tqdm import tqdm
-    from scipy.stats import spearmanr, rankdata
+    from scipy.stats import spearmanr, pearsonr, mannwhitneyu, rankdata
 
     os.makedirs(save_dir, exist_ok=True)
     model.eval()
 
     num_models = int(model.num_models)
-    if len(model_names) != num_models:
-        raise ValueError(
-            f"len(model_names)={len(model_names)} but model.num_models={num_models}."
-        )
-
     test_dataset = test_loader.dataset
     num_samples = len(test_dataset)
     bce_none = nn.BCEWithLogitsLoss(reduction="none")
 
-    # These are the same shared aggregation coefficients used in the model.
     with torch.no_grad():
-        alpha = torch.softmax(
-            model.hesitant_fuzzy.aggregation_weights.detach(), dim=0
-        )
-    num_memberships = int(model.hesitant_fuzzy.num_memberships)
-    if alpha.numel() != num_memberships:
-        raise RuntimeError(
-            f"Expected {num_memberships} aggregation coefficients, got {alpha.numel()}."
-        )
+        alpha = torch.softmax(model.hesitant_fuzzy.aggregation_weights.detach(), dim=0)
 
     y_true_all, y_score_all, y_pred_all = [], [], []
-    weights_all, raw_scores_all, memberships_all = [], [], []
+    weights_all, raw_scores_all, mean_memb_all = [], [], []
     loo_deltas_all, active_masks_all = [], []
     sample_rows, prediction_lines = [], []
-
     TP = TN = FP = FN = 0
-    max_reconstruction_error = 0.0
+    max_recon_err = 0.0
 
-    print(
-        f"\nRunning unified evaluation + per-membership LOO analysis "
-        f"on {num_samples} samples..."
-    )
+    print(f"\nRunning unified evaluation + LOO analysis on {num_samples} samples...")
 
     with torch.no_grad():
-        for sample_idx in tqdm(range(num_samples), desc="Final Eval + membership LOO"):
+        for sample_idx in tqdm(range(num_samples), desc="Eval + LOO"):
             image, label = test_dataset[sample_idx]
             image = image.unsqueeze(0).to(device)
             label_int = int(label)
-            label_t = torch.tensor(
-                [float(label_int)], dtype=torch.float32, device=device
-            )
+            label_t = torch.tensor([float(label_int)], device=device)
 
-            # Retain filenames when the test dataset is a Subset/TransformSubset.
             filename = f"sample_{sample_idx:06d}"
             try:
                 if hasattr(test_dataset, "indices") and hasattr(test_dataset, "dataset"):
@@ -136,398 +98,254 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             ensemble_logit, final_weights, memberships, individual_outputs = model(
                 image, return_details=True
             )
-
             final_weights_1d = final_weights.reshape(-1).clone()
-            memberships_2d = memberships[0]  # (num_models, num_memberships)
+            memberships_2d = memberships[0]
             logits_1d = individual_outputs.reshape(-1)
 
-            if final_weights_1d.numel() != num_models:
-                raise RuntimeError("Unexpected shape for final routing weights.")
-            if memberships_2d.shape != (num_models, num_memberships):
-                raise RuntimeError(
-                    "Unexpected membership tensor shape: "
-                    f"{tuple(memberships_2d.shape)}; expected "
-                    f"({num_models}, {num_memberships})."
-                )
-            if logits_1d.numel() != num_models:
-                raise RuntimeError("Unexpected shape for individual model logits.")
-
-            # Membership aggregation used by HFDE: q_i = sum_k alpha_k * h_ik.
             raw_scores = (memberships_2d * alpha.view(1, -1)).sum(dim=1)
+            mean_memb = memberships_2d.mean(dim=1)
 
-            # In HFDE, excluded models have exactly zero final weight. Use > 0
-            # rather than an arbitrary 1e-4 threshold so every model that actually
-            # contributes to the prediction is included in the LOO analysis.
             active_mask = final_weights_1d > 0.0
             num_active = int(active_mask.sum().item())
 
             original_logit = ensemble_logit.reshape(-1)[0]
-            reconstructed_logit = (final_weights_1d * logits_1d).sum()
-            reconstruction_error = float(
-                torch.abs(reconstructed_logit - original_logit).item()
-            )
-            max_reconstruction_error = max(
-                max_reconstruction_error, reconstruction_error
+            recon_logit = (final_weights_1d * logits_1d).sum()
+            max_recon_err = max(
+                max_recon_err, float(torch.abs(recon_logit - original_logit).item())
             )
 
-            full_loss = float(
-                bce_none(ensemble_logit.reshape(1), label_t).item()
-            )
-            probability = float(torch.sigmoid(original_logit).item())
-            prediction = int(probability > 0.5)
+            full_loss = float(bce_none(ensemble_logit.reshape(1), label_t).item())
+            prob = float(torch.sigmoid(original_logit).item())
+            pred = int(prob > 0.5)
 
-            # LOO is defined for active models only and only when at least two
-            # models remain available. A one-model sample has no valid LOO
-            # counterfactual because removing its only model leaves no ensemble.
+            # LOO delta; undefined for single-active samples.
             loo_deltas = np.full(num_models, np.nan, dtype=np.float64)
-            loo_losses = np.full(num_models, np.nan, dtype=np.float64)
             if num_active >= 2:
                 for j in torch.where(active_mask)[0].tolist():
-                    loo_weights = final_weights_1d.clone()
-                    loo_weights[j] = 0.0
-                    remaining_weight = loo_weights.sum()
-                    if float(remaining_weight.item()) <= 1e-12:
+                    loo_w = final_weights_1d.clone()
+                    loo_w[j] = 0.0
+                    if float(loo_w.sum().item()) <= 1e-12:
                         continue
-                    loo_weights = loo_weights / remaining_weight
-                    loo_logit = (loo_weights * logits_1d).sum().reshape(1)
+                    loo_w = loo_w / loo_w.sum()
+                    loo_logit = (loo_w * logits_1d).sum().reshape(1)
                     loo_loss = float(bce_none(loo_logit, label_t).item())
-                    loo_losses[j] = loo_loss
                     loo_deltas[j] = loo_loss - full_loss
 
-            # Store sample-level arrays for the statistical analysis.
             y_true_all.append(label_int)
-            y_score_all.append(probability)
-            y_pred_all.append(prediction)
+            y_score_all.append(prob)
+            y_pred_all.append(pred)
             weights_all.append(final_weights_1d.cpu().numpy())
             raw_scores_all.append(raw_scores.cpu().numpy())
-            memberships_all.append(memberships_2d.cpu().numpy())
+            mean_memb_all.append(mean_memb.cpu().numpy())
             loo_deltas_all.append(loo_deltas)
             active_masks_all.append(active_mask.cpu().numpy())
 
             if label_int == 1:
-                if prediction == 1:
-                    TP += 1
-                else:
-                    FN += 1
+                if pred == 1: TP += 1
+                else: FN += 1
             else:
-                if prediction == 1:
-                    FP += 1
-                else:
-                    TN += 1
+                if pred == 1: FP += 1
+                else: TN += 1
 
             prediction_lines.append(
-                f"{sample_idx + 1:<10} {filename[:55]:<60} "
-                f"{label_int:<10} {prediction:<10} "
-                f"{'Yes' if prediction == label_int else 'No':<10}"
+                f"{sample_idx+1:<10} {filename[:55]:<60} {label_int:<10} "
+                f"{pred:<10} {'Yes' if pred == label_int else 'No':<10}"
             )
 
-            # One row per sample-model pair. The individual h_ik values are
-            # recorded for all models; LOO values exist only for active models.
-            for j, model_name in enumerate(model_names):
-                row = {
+            for j, mname in enumerate(model_names):
+                sample_rows.append({
                     "sample_index": sample_idx,
-                    "filename": filename,
                     "true_label": label_int,
-                    "ensemble_logit": float(original_logit.item()),
-                    "ensemble_probability": probability,
-                    "ensemble_bce": full_loss,
                     "num_active_models": num_active,
-                    "model_name": model_name,
+                    "model_name": mname,
                     "is_active": int(bool(active_mask[j].item())),
-                    "raw_membership_score_q": float(raw_scores[j].item()),
+                    "mean_membership_hbar": float(mean_memb[j].item()),
+                    "alpha_weighted_q": float(raw_scores[j].item()),
                     "final_routing_weight": float(final_weights_1d[j].item()),
-                    "individual_logit": (
-                        float(logits_1d[j].item()) if bool(active_mask[j].item()) else ""
-                    ),
-                    "loo_loss_without_model": (
-                        float(loo_losses[j]) if np.isfinite(loo_losses[j]) else ""
-                    ),
-                    "loo_delta_loss_increase": (
-                        float(loo_deltas[j]) if np.isfinite(loo_deltas[j]) else ""
-                    ),
-                }
-                for k in range(num_memberships):
-                    row[f"membership_h{k + 1}"] = float(memberships_2d[j, k].item())
-                sample_rows.append(row)
+                    "loo_delta": float(loo_deltas[j]) if np.isfinite(loo_deltas[j]) else "",
+                    "ensemble_bce": full_loss,
+                })
 
-    # Convert to arrays.
-    y_true_np = np.asarray(y_true_all, dtype=np.int64)
-    y_score_np = np.asarray(y_score_all, dtype=np.float64)
-    y_pred_np = np.asarray(y_pred_all, dtype=np.int64)
-    weights_np = np.asarray(weights_all, dtype=np.float64)
-    raw_scores_np = np.asarray(raw_scores_all, dtype=np.float64)
-    memberships_np = np.asarray(memberships_all, dtype=np.float64)
-    loo_np = np.asarray(loo_deltas_all, dtype=np.float64)
-    active_np = np.asarray(active_masks_all, dtype=bool)
+    y_true_np = np.array(y_true_all, dtype=np.int64)
+    y_score_np = np.array(y_score_all, dtype=np.float64)
+    y_pred_np = np.array(y_pred_all, dtype=np.int64)
+    weights_np = np.array(weights_all, dtype=np.float64)
+    raw_scores_np = np.array(raw_scores_all, dtype=np.float64)
+    mean_memb_np = np.array(mean_memb_all, dtype=np.float64)
+    loo_np = np.array(loo_deltas_all, dtype=np.float64)
+    active_np = np.array(active_masks_all, dtype=bool)
 
     total_samples = len(y_true_np)
-    if total_samples == 0:
-        raise RuntimeError("No test samples were successfully evaluated.")
 
-    # -------------------------- Original test metrics --------------------------
-    correct_count = TP + TN
-    acc = 100.0 * correct_count / total_samples
+    # ---------------- Metrics ----------------
+    correct = TP + TN
+    acc = 100.0 * correct / total_samples
     precision_real = TP / (TP + FP) if (TP + FP) else 0.0
     recall_real = TP / (TP + FN) if (TP + FN) else 0.0
-    f1_real = (
-        2 * precision_real * recall_real / (precision_real + recall_real)
-        if (precision_real + recall_real) else 0.0
-    )
+    f1_real = 2*precision_real*recall_real/(precision_real+recall_real) if (precision_real+recall_real) else 0.0
     precision_fake = TN / (TN + FN) if (TN + FN) else 0.0
     recall_fake = TN / (TN + FP) if (TN + FP) else 0.0
-    f1_fake = (
-        2 * precision_fake * recall_fake / (precision_fake + recall_fake)
-        if (precision_fake + recall_fake) else 0.0
-    )
-    macro_precision = (precision_real + precision_fake) / 2
-    macro_recall = (recall_real + recall_fake) / 2
+    f1_fake = 2*precision_fake*recall_fake/(precision_fake+recall_fake) if (precision_fake+recall_fake) else 0.0
     macro_f1 = (f1_real + f1_fake) / 2
-    balanced_acc = 100.0 * macro_recall
+    balanced_acc = 100.0 * (recall_real + recall_fake) / 2
 
-    cm = np.array([[TN, FP], [FN, TP]], dtype=int)
+    cm = np.array([[TN, FP], [FN, TP]])
     plt.figure(figsize=(8, 6))
-    sns.heatmap(
-        cm, annot=True, fmt="d", cmap="Blues",
-        xticklabels=["Predicted Fake", "Predicted Real"],
-        yticklabels=["Actual Fake", "Actual Real"],
-        cbar=True, annot_kws={"size": 16},
-    )
-    plt.title(
-        f"Confusion Matrix\nAccuracy: {acc:.2f}% | "
-        f"Balanced Acc: {balanced_acc:.2f}% | Macro-F1: {macro_f1:.4f}",
-        fontsize=13, fontweight="bold",
-    )
-    plt.ylabel("True Label", fontsize=12)
-    plt.xlabel("Predicted Label", fontsize=12)
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                xticklabels=['Predicted Fake', 'Predicted Real'],
+                yticklabels=['Actual Fake', 'Actual Real'],
+                cbar=True, annot_kws={"size": 16})
+    plt.title(f'Confusion Matrix\nAccuracy: {acc:.2f}% | Bal Acc: {balanced_acc:.2f}% | Macro-F1: {macro_f1:.4f}',
+              fontsize=13, fontweight='bold')
+    plt.ylabel('True Label'); plt.xlabel('Predicted Label')
     plt.tight_layout()
-    plt.savefig(
-        os.path.join(save_dir, "confusion_matrix.png"),
-        dpi=300, bbox_inches="tight",
-    )
+    plt.savefig(os.path.join(save_dir, 'confusion_matrix.png'), dpi=300, bbox_inches='tight')
     plt.close()
 
-    print("\n" + "=" * 70)
-    print("FINAL RESULTS")
-    print("=" * 70)
-    print(f"Accuracy          : {acc:.2f}%")
-    print(f"Balanced Accuracy : {balanced_acc:.2f}%")
-    print(f"Macro-F1          : {macro_f1:.4f}")
-    print(
-        f"Fake (0): Precision={precision_fake:.4f}, "
-        f"Recall={recall_fake:.4f}, F1={f1_fake:.4f}"
-    )
-    print(
-        f"Real (1): Precision={precision_real:.4f}, "
-        f"Recall={recall_real:.4f}, F1={f1_real:.4f}"
-    )
-    print("=" * 70)
+    print(f"\nAccuracy: {acc:.2f}% | Bal Acc: {balanced_acc:.2f}% | Macro-F1: {macro_f1:.4f}")
+    print(f"Fake (0): P={precision_fake:.4f}, R={recall_fake:.4f}, F1={f1_fake:.4f}")
+    print(f"Real (1): P={precision_real:.4f}, R={recall_real:.4f}, F1={f1_real:.4f}")
 
-    # ------------------------- Correlation/statistics helpers -------------------------
-    def spearman_result(x, y):
-        x = np.asarray(x, dtype=np.float64)
-        y = np.asarray(y, dtype=np.float64)
-        valid = np.isfinite(x) & np.isfinite(y)
-        x, y = x[valid], y[valid]
-        if len(x) < 3 or np.unique(x).size < 2 or np.unique(y).size < 2:
-            return {"n": int(len(x)), "rho": None, "p_value": None}
-        result = spearmanr(x, y)
-        rho = float(result.statistic)
-        p_value = float(result.pvalue)
-        return {"n": int(len(x)), "rho": rho, "p_value": p_value}
+    # ---------------- Stats helpers ----------------
+    def stat_corr(x, y):
+        x = np.asarray(x, dtype=np.float64); y = np.asarray(y, dtype=np.float64)
+        mask = np.isfinite(x) & np.isfinite(y)
+        x, y = x[mask], y[mask]
+        if len(x) < 3 or np.std(x) < 1e-12 or np.std(y) < 1e-12:
+            return {"n": int(len(x)), "spearman_rho": None, "spearman_p": None,
+                    "pearson_r": None, "pearson_p": None}
+        try:
+            sr, sp = spearmanr(x, y); sr, sp = float(sr), float(sp)
+        except Exception:
+            sr, sp = None, None
+        try:
+            pr, pp = pearsonr(x, y); pr, pp = float(pr), float(pp)
+        except Exception:
+            pr, pp = None, None
+        return {"n": int(len(x)), "spearman_rho": sr, "spearman_p": sp,
+                "pearson_r": pr, "pearson_p": pp}
 
-    def bootstrap_spearman_ci(x, y, n_boot=3000, seed=42):
-        """Percentile CI from image-level resampling within one model."""
-        x = np.asarray(x, dtype=np.float64)
-        y = np.asarray(y, dtype=np.float64)
-        valid = np.isfinite(x) & np.isfinite(y)
-        x, y = x[valid], y[valid]
+    def bootstrap_spearman_ci(x, y, n_boot=2000, seed=42):
+        x = np.asarray(x, dtype=np.float64); y = np.asarray(y, dtype=np.float64)
+        mask = np.isfinite(x) & np.isfinite(y)
+        x, y = x[mask], y[mask]
         n = len(x)
-        if n < 5 or np.unique(x).size < 2 or np.unique(y).size < 2:
+        if n < 5 or np.std(x) < 1e-12 or np.std(y) < 1e-12:
             return {"n": int(n), "ci95_low": None, "ci95_high": None}
-
-        # Vectorized image-level bootstrap. Spearman correlation is Pearson
-        # correlation of average ranks; ranking each bootstrap row preserves
-        # correct tie handling while avoiding thousands of Python-level calls.
         rng = np.random.default_rng(seed)
         indices = rng.integers(0, n, size=(n_boot, n))
-        xb = x[indices]
-        yb = y[indices]
-        rank_x = rankdata(xb, axis=1, method="average")
-        rank_y = rankdata(yb, axis=1, method="average")
-        rank_x -= rank_x.mean(axis=1, keepdims=True)
-        rank_y -= rank_y.mean(axis=1, keepdims=True)
-        numerator = np.sum(rank_x * rank_y, axis=1)
-        denominator = np.sqrt(
-            np.sum(rank_x * rank_x, axis=1) * np.sum(rank_y * rank_y, axis=1)
-        )
-        boot_rhos = np.divide(
-            numerator, denominator,
-            out=np.full(n_boot, np.nan, dtype=np.float64),
-            where=denominator > 0,
-        )
-        boot_rhos = boot_rhos[np.isfinite(boot_rhos)]
-        if len(boot_rhos) < max(100, n_boot // 10):
+        xb, yb = x[indices], y[indices]
+        rx = rankdata(xb, axis=1, method="average")
+        ry = rankdata(yb, axis=1, method="average")
+        rx -= rx.mean(axis=1, keepdims=True)
+        ry -= ry.mean(axis=1, keepdims=True)
+        num = np.sum(rx * ry, axis=1)
+        den = np.sqrt(np.sum(rx*rx, axis=1) * np.sum(ry*ry, axis=1))
+        rhos = np.divide(num, den, out=np.full(n_boot, np.nan), where=den > 0)
+        rhos = rhos[np.isfinite(rhos)]
+        if len(rhos) < max(100, n_boot // 10):
             return {"n": int(n), "ci95_low": None, "ci95_high": None}
-        low, high = np.percentile(boot_rhos, [2.5, 97.5])
-        return {
-            "n": int(n),
-            "ci95_low": float(low),
-            "ci95_high": float(high),
-        }
+        lo, hi = np.percentile(rhos, [2.5, 97.5])
+        return {"n": int(n), "ci95_low": float(lo), "ci95_high": float(hi)}
 
-    def holm_adjust(p_values):
-        """Holm-Bonferroni adjusted p-values; preserves None entries."""
-        adjusted = [None] * len(p_values)
-        valid_items = [(i, float(p)) for i, p in enumerate(p_values) if p is not None]
-        if not valid_items:
-            return adjusted
-        ordered = sorted(valid_items, key=lambda item: item[1])
-        m = len(ordered)
-        running_max = 0.0
-        for rank, (original_idx, p_value) in enumerate(ordered):
-            candidate = min(1.0, (m - rank) * p_value)
-            running_max = max(running_max, candidate)
-            adjusted[original_idx] = float(running_max)
-        return adjusted
-
-    # ------------------ Per-model: q and every individual h_k vs LOO ------------------
+    # ---------------- Per-model analysis ----------------
     per_model = {}
-    per_model_rows = []
-    membership_test_refs = []
-    membership_p_values = []
+    print(f"\n{'='*120}")
+    print("PER-MODEL: Membership / Weight vs. LOO contribution")
+    print("delta = BCE(without model) - BCE(ensemble); >0 = model was helpful")
+    print(f"{'='*120}")
 
-    print("\n" + "=" * 116)
-    print("MEMBERSHIP-DIMENSION ANALYSIS: each h_ik versus LOO contribution")
-    print("LOO delta = BCE(without active model i) - BCE(full ensemble); positive = helpful.")
-    print("Correlations are computed separately for each model, on samples where that model is active.")
-    print("=" * 116)
-
-    for j, model_name in enumerate(model_names):
+    for j, mname in enumerate(model_names):
         valid = active_np[:, j] & np.isfinite(loo_np[:, j])
+        n_act = int(valid.sum())
+        if n_act < 10:
+            per_model[mname] = {"n_active": n_act, "note": "too few"}
+            continue
+
         delta = loo_np[valid, j]
+        w = weights_np[valid, j]
+        hbar = mean_memb_np[valid, j]
         q = raw_scores_np[valid, j]
 
-        helpful_pct = float(np.mean(delta > 0) * 100.0) if len(delta) else None
-        mean_delta = float(np.mean(delta)) if len(delta) else None
-        median_delta = float(np.median(delta)) if len(delta) else None
+        corr_q = stat_corr(q, delta)
+        corr_w = stat_corr(w, delta)
+        corr_h = stat_corr(hbar, delta)
+        ci_q = bootstrap_spearman_ci(q, delta, seed=4200 + j)
 
-        q_corr = spearman_result(q, delta)
-        q_ci = bootstrap_spearman_ci(q, delta, seed=4200 + j)
-        membership_stats = {}
+        pos = delta > 0; neg = delta <= 0
+        p_mw = None
+        if pos.sum() >= 3 and neg.sum() >= 3:
+            try:
+                _, p_mw = mannwhitneyu(w[pos], w[neg], alternative="greater")
+                p_mw = float(p_mw)
+            except Exception:
+                pass
 
-        print(f"\nModel: {model_name} | N active with valid LOO = {len(delta)}")
-        print(
-            f"  q_i (alpha-weighted membership): rho="
-            f"{q_corr['rho'] if q_corr['rho'] is not None else float('nan'):+.4f}, "
-            f"95% CI=[{q_ci['ci95_low'] if q_ci['ci95_low'] is not None else float('nan'):+.4f}, "
-            f"{q_ci['ci95_high'] if q_ci['ci95_high'] is not None else float('nan'):+.4f}]"
-        )
+        mean_w_pos = float(w[pos].mean()) if pos.any() else None
+        mean_w_neg = float(w[neg].mean()) if neg.any() else None
 
-        for k in range(num_memberships):
-            h_values = memberships_np[valid, j, k]
-            corr = spearman_result(h_values, delta)
-            ci = bootstrap_spearman_ci(
-                h_values, delta, seed=10000 + j * 100 + k
-            )
-            membership_stats[f"h_{k + 1}"] = {
-                "spearman": corr,
-                "bootstrap_ci95": ci,
-            }
-            membership_test_refs.append((model_name, k, corr["p_value"]))
-            membership_p_values.append(corr["p_value"])
-
-            rho_text = (
-                f"{corr['rho']:+.4f}" if corr["rho"] is not None else "NA"
-            )
-            ci_text = (
-                f"[{ci['ci95_low']:+.4f}, {ci['ci95_high']:+.4f}]"
-                if ci["ci95_low"] is not None else "NA"
-            )
-            print(
-                f"  h_{k + 1}: rho={rho_text:>8} | 95% CI={ci_text:>23} "
-                f"| p={corr['p_value'] if corr['p_value'] is not None else float('nan'):.4g}"
-            )
-
-        per_model[model_name] = {
-            "n_active_samples_with_valid_loo": int(len(delta)),
-            "loo_helpful_percentage": helpful_pct,
-            "loo_mean_delta": mean_delta,
-            "loo_median_delta": median_delta,
-            "q_alpha_weighted_membership_vs_loo": {
-                "spearman": q_corr,
-                "bootstrap_ci95": q_ci,
-            },
-            "individual_memberships_vs_loo": membership_stats,
+        per_model[mname] = {
+            "n_active_with_valid_loo": n_act,
+            "helpful_pct": float(pos.mean() * 100),
+            "mean_delta": float(delta.mean()),
+            "median_delta": float(np.median(delta)),
+            "q_vs_delta": corr_q,
+            "q_vs_delta_bootstrap_ci": ci_q,
+            "weight_vs_delta": corr_w,
+            "mean_membership_vs_delta": corr_h,
+            "mannwhitney_p_when_helpful_vs_not": p_mw,
+            "mean_weight_when_helpful": mean_w_pos,
+            "mean_weight_when_not_helpful": mean_w_neg,
         }
 
-    # Correct the p-values across all model x membership-dimension tests.
-    adjusted_p_values = holm_adjust(membership_p_values)
-    for (model_name, k, _), adjusted_p in zip(
-        membership_test_refs, adjusted_p_values
-    ):
-        per_model[model_name]["individual_memberships_vs_loo"][f"h_{k + 1}"][
-            "spearman"
-        ]["p_value_holm"] = adjusted_p
+        print(f"\n{mname} (N={n_act}): helpful={pos.mean()*100:.1f}%, mean Δ={delta.mean():.4f}")
+        print(f"  PRIMARY q_i vs Δ:  ρ={corr_q['spearman_rho']:+.4f} (p={corr_q['spearman_p']:.4g}) "
+              f"95% CI [{ci_q['ci95_low']:+.4f}, {ci_q['ci95_high']:+.4f}]")
+        print(f"  w_i vs Δ:          ρ={corr_w['spearman_rho']:+.4f} (p={corr_w['spearman_p']:.4g})")
+        print(f"  h̄_i vs Δ:          ρ={corr_h['spearman_rho']:+.4f} (p={corr_h['spearman_p']:.4g})")
+        print(f"  w|Δ>0 = {mean_w_pos:.4f} vs w|Δ≤0 = {mean_w_neg:.4f} (MW p={p_mw if p_mw else float('nan'):.4g})")
 
-    # One clean row per model and membership dimension for easy manuscript use.
-    for model_name, stats in per_model.items():
-        for membership_name, result in stats["individual_memberships_vs_loo"].items():
-            corr = result["spearman"]
-            ci = result["bootstrap_ci95"]
-            per_model_rows.append({
-                "model_name": model_name,
-                "num_active_samples": stats["n_active_samples_with_valid_loo"],
-                "loo_helpful_percentage": stats["loo_helpful_percentage"],
-                "loo_mean_delta": stats["loo_mean_delta"],
-                "loo_median_delta": stats["loo_median_delta"],
-                "membership_dimension": membership_name,
-                "spearman_rho": corr["rho"],
-                "p_value": corr["p_value"],
-                "p_value_holm_across_all_h_tests": corr.get("p_value_holm"),
-                "bootstrap_ci95_low": ci["ci95_low"],
-                "bootstrap_ci95_high": ci["ci95_high"],
-            })
+    # ---------------- Top-1 agreement ----------------
+    top1_matches, top1_chances = [], []
+    for s in range(total_samples):
+        active_idx = np.where(active_np[s] & np.isfinite(loo_np[s]))[0]
+        if len(active_idx) < 2:
+            continue
+        top_w = active_idx[np.argmax(weights_np[s, active_idx])]
+        top_d = active_idx[np.argmax(loo_np[s, active_idx])]
+        top1_matches.append(int(top_w == top_d))
+        top1_chances.append(1.0 / len(active_idx))
 
-    # ------------------------------- Save files -------------------------------
-    sample_csv = os.path.join(save_dir, "hfde_membership_loo_per_sample.csv")
-    if sample_rows:
-        with open(sample_csv, "w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=list(sample_rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(sample_rows)
+    top1_agreement = {
+        "n_samples_with_multi_active": len(top1_matches),
+        "agreement_pct": float(np.mean(top1_matches) * 100) if top1_matches else None,
+        "sample_specific_chance_pct": float(np.mean(top1_chances) * 100) if top1_chances else None,
+    }
+    print(f"\nTop-1 agreement: {top1_agreement['agreement_pct']:.2f}% "
+          f"(chance: {top1_agreement['sample_specific_chance_pct']:.2f}%, "
+          f"N={top1_agreement['n_samples_with_multi_active']})")
 
-    model_csv = os.path.join(save_dir, "hfde_membership_loo_per_model.csv")
-    if per_model_rows:
-        with open(model_csv, "w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=list(per_model_rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(per_model_rows)
-
-    alpha_values = [float(v) for v in alpha.cpu().tolist()]
+    # ---------------- Save ----------------
     analysis = {
         "dataset": getattr(args, "dataset", None),
         "seed": getattr(args, "seed", None),
         "num_test_samples": int(total_samples),
         "num_models": int(num_models),
-        "num_membership_dimensions": int(num_memberships),
-        "shared_alpha": alpha_values,
-        "max_logit_reconstruction_error": float(max_reconstruction_error),
-        "loo_definition": (
-            "BCE(logit of remaining active models with renormalized original final "
-            "weights, y) - BCE(full ensemble logit, y)"
-        ),
-        "analysis_scope": (
-            "For each model separately, correlations are computed across test images "
-            "where that model is active and LOO is defined."
-        ),
-        "primary_tests": "Spearman(h_ik, LOO_delta) for every model i and membership dimension k.",
-        "multiple_testing": "Holm-Bonferroni correction across all model x membership-dimension p-values.",
-        "bootstrap": "Percentile 95% CI using image-level resampling within each model; 3000 replicates.",
+        "max_logit_reconstruction_error": float(max_recon_err),
+        "loo_definition": "delta_i = BCE(ensemble without model i) - BCE(ensemble); >0 = helpful",
+        "primary_test": "Spearman(alpha-weighted membership q_i, LOO delta) per model",
+        "supporting_tests": [
+            "Spearman(final routing weight w_i, LOO delta) per model",
+            "Spearman(mean membership h̄_i, LOO delta) per model",
+            "Mann-Whitney U on w_i|delta>0 vs w_i|delta<=0 (directional)",
+            "Top-1 agreement: argmax w vs argmax delta",
+        ],
         "per_model": per_model,
+        "top1_agreement": top1_agreement,
         "interpretation_caution": (
-            "LOO measures conditional marginal contribution under the current active "
-            "ensemble and aggregation weights. A correlation does not establish that "
-            "membership values are calibrated competence estimates or causal effects."
+            "LOO delta measures conditional marginal contribution under current active "
+            "ensemble and aggregation weights. Correlation does not establish calibrated "
+            "competence estimates."
         ),
     }
 
@@ -537,67 +355,51 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
 
     summary_path = os.path.join(save_dir, "hfde_membership_loo_summary.txt")
     with open(summary_path, "w", encoding="utf-8") as f:
-        f.write("HFDE: INDIVIDUAL MEMBERSHIP VALUES vs. LOO CONTRIBUTION\n")
-        f.write("=" * 100 + "\n")
-        f.write(
-            f"Dataset: {getattr(args, 'dataset', None)} | "
-            f"Seed: {getattr(args, 'seed', None)}\n"
-        )
+        f.write("HFDE: MEMBERSHIP / WEIGHT vs. LOO CONTRIBUTION\n")
+        f.write("="*100 + "\n")
+        f.write(f"Dataset: {getattr(args, 'dataset', None)} | Seed: {getattr(args, 'seed', None)}\n")
         f.write(f"Test samples: {total_samples}\n")
-        f.write(f"Shared alpha: {alpha_values}\n")
-        f.write(f"Maximum logit reconstruction error: {max_reconstruction_error:.10g}\n\n")
-        f.write(
-            "LOO delta = BCE(without active model) - BCE(full ensemble). "
-            "Positive values indicate that the model reduced ensemble loss.\n"
-        )
-        f.write(
-            "Correlations are calculated per model across samples where that model "
-            "was active; single-active samples have undefined LOO and are excluded.\n\n"
-        )
+        f.write("LOO delta = BCE(without model) - BCE(ensemble); >0 = model helped.\n")
+        f.write(f"Max logit reconstruction error: {max_recon_err:.2e}\n\n")
+        for mname, stats in per_model.items():
+            if "note" in stats:
+                f.write(f"Model {mname}: {stats['note']}\n"); continue
+            f.write("-"*100 + "\n")
+            f.write(f"Model: {mname}\n")
+            f.write(f"  N active with valid LOO: {stats['n_active_with_valid_loo']}\n")
+            f.write(f"  Helpful: {stats['helpful_pct']:.2f}%\n")
+            f.write(f"  Mean Δ: {stats['mean_delta']:.5f} | Median Δ: {stats['median_delta']:.5f}\n")
+            cq = stats["q_vs_delta"]; ci = stats["q_vs_delta_bootstrap_ci"]
+            f.write(f"  PRIMARY q_i vs Δ: ρ={cq['spearman_rho']:+.4f}, p={cq['spearman_p']:.4g}, "
+                    f"95% CI [{ci['ci95_low']:+.4f}, {ci['ci95_high']:+.4f}]\n")
+            cw = stats["weight_vs_delta"]
+            f.write(f"  w_i vs Δ: ρ={cw['spearman_rho']:+.4f}, p={cw['spearman_p']:.4g}\n")
+            ch = stats["mean_membership_vs_delta"]
+            f.write(f"  h̄_i vs Δ: ρ={ch['spearman_rho']:+.4f}, p={ch['spearman_p']:.4g}\n")
+            f.write(f"  Directional: w|Δ>0={stats['mean_weight_when_helpful']:.4f}, "
+                    f"w|Δ≤0={stats['mean_weight_when_not_helpful']:.4f}, "
+                    f"MW p={stats['mannwhitney_p_when_helpful_vs_not']}\n\n")
+        f.write("="*100 + "\n")
+        f.write(f"Top-1 agreement: {top1_agreement['agreement_pct']:.2f}% "
+                f"(chance {top1_agreement['sample_specific_chance_pct']:.2f}%, "
+                f"N={top1_agreement['n_samples_with_multi_active']})\n")
 
-        for model_name, stats in per_model.items():
-            f.write("-" * 100 + "\n")
-            f.write(f"Model: {model_name}\n")
-            f.write(f"N active samples with valid LOO: {stats['n_active_samples_with_valid_loo']}\n")
-            f.write(f"LOO helpful: {stats['loo_helpful_percentage']:.2f}%\n")
-            f.write(f"Mean LOO delta: {stats['loo_mean_delta']:.6f}\n")
-            f.write(f"Median LOO delta: {stats['loo_median_delta']:.6f}\n")
+    sample_csv = os.path.join(save_dir, "hfde_membership_loo_per_sample.csv")
+    if sample_rows:
+        with open(sample_csv, "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=list(sample_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(sample_rows)
 
-            q_res = stats["q_alpha_weighted_membership_vs_loo"]
-            q_corr = q_res["spearman"]
-            q_ci = q_res["bootstrap_ci95"]
-            f.write(
-                "q_i (alpha-weighted membership): "
-                f"Spearman rho={q_corr['rho']}, "
-                f"95% CI=[{q_ci['ci95_low']}, {q_ci['ci95_high']}]\n"
-            )
-            f.write("Individual membership dimensions:\n")
-            for membership_name, result in stats["individual_memberships_vs_loo"].items():
-                corr = result["spearman"]
-                ci = result["bootstrap_ci95"]
-                f.write(
-                    f"  {membership_name}: rho={corr['rho']}, "
-                    f"p={corr['p_value']}, Holm-adjusted p={corr.get('p_value_holm')}, "
-                    f"95% CI=[{ci['ci95_low']}, {ci['ci95_high']}]\n"
-                )
-            f.write("\n")
-
-        f.write("\nInterpretation limitation: LOO is a conditional marginal contribution, "
-                "not a calibrated estimate of model competence.\n")
-
-    # Preserve the original activation statistics output.
+    # Activation stats (unchanged)
     activation_mask = active_np
     activation_stats = {
-        "activation_rates_pct": {
-            name: float(activation_mask[:, j].mean() * 100.0)
-            for j, name in enumerate(model_names)
-        },
-        "average_weights": {
-            name: float(weights_np[:, j].mean()) for j, name in enumerate(model_names)
-        },
-        "max_weights": {
-            name: float(weights_np[:, j].max()) for j, name in enumerate(model_names)
-        },
+        "activation_rates_pct": {n: float(activation_mask[:, j].mean()*100)
+                                 for j, n in enumerate(model_names)},
+        "average_weights": {n: float(weights_np[:, j].mean())
+                            for j, n in enumerate(model_names)},
+        "max_weights": {n: float(weights_np[:, j].max())
+                        for j, n in enumerate(model_names)},
         "active_per_sample_stats": {
             "min": int(activation_mask.sum(axis=1).min()),
             "max": int(activation_mask.sum(axis=1).max()),
@@ -605,64 +407,41 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             "median": float(np.median(activation_mask.sum(axis=1))),
         },
         "per_sample_weights": weights_np.tolist(),
-        "per_sample_raw_membership_scores": raw_scores_np.tolist(),
-        "per_sample_memberships": memberships_np.tolist(),
     }
-    with open(
-        os.path.join(save_dir, "model_activation_stats.json"),
-        "w", encoding="utf-8",
-    ) as f:
+    with open(os.path.join(save_dir, "model_activation_stats.json"), "w", encoding="utf-8") as f:
         json.dump(activation_stats, f, indent=2, ensure_ascii=False)
 
-    # Preserve original prediction log and ROC outputs.
+    # Prediction log + ROC (unchanged)
     output_lines = [
-        "-" * 100,
-        "SUMMARY STATISTICS:",
-        "-" * 100,
+        "-"*100, "SUMMARY STATISTICS:", "-"*100,
         f"Overall Accuracy: {acc:.2f}%",
         f"Balanced Accuracy: {balanced_acc:.2f}%",
         f"Macro F1-Score: {macro_f1:.4f}",
-        f"Correct Predictions: {correct_count} ({acc:.2f}%)",
-        f"Incorrect Predictions: {total_samples - correct_count} ({100.0 - acc:.2f}%)",
-        "",
-        "SAMPLE-BY-SAMPLE PREDICTIONS:",
+        f"Correct Predictions: {correct} ({acc:.2f}%)",
+        f"Incorrect Predictions: {total_samples - correct} ({100.0 - acc:.2f}%)",
+        "", "SAMPLE-BY-SAMPLE PREDICTIONS:",
         f"{'ID':<10} {'Filename':<60} {'True':<10} {'Pred':<10} {'Correct':<10}",
-        "-" * 100,
+        "-"*100,
     ] + prediction_lines
-    with open(
-        os.path.join(save_dir, "prediction_log.txt"),
-        "w", encoding="utf-8",
-    ) as f:
+    with open(os.path.join(save_dir, "prediction_log.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(output_lines))
 
     roc_json = {
-        "metadata": {
-            "seed": getattr(args, "seed", None),
-            "dataset": getattr(args, "dataset", None),
-            "num_samples": int(total_samples),
-            "positive_count": int(np.sum(y_true_np)),
-            "negative_count": int(total_samples - np.sum(y_true_np)),
-            "model": "fuzzy_hesitant_ensemble",
-        },
-        "y_true": y_true_np.tolist(),
-        "y_score": y_score_np.tolist(),
+        "metadata": {"seed": getattr(args, "seed", None),
+                     "dataset": getattr(args, "dataset", None),
+                     "num_samples": int(total_samples),
+                     "positive_count": int(np.sum(y_true_np)),
+                     "negative_count": int(total_samples - np.sum(y_true_np))},
+        "y_true": y_true_np.tolist(), "y_score": y_score_np.tolist(),
         "y_pred": y_pred_np.tolist(),
     }
-    with open(
-        os.path.join(save_dir, "roc_data_test.json"),
-        "w", encoding="utf-8",
-    ) as f:
+    with open(os.path.join(save_dir, "roc_data_test.json"), "w", encoding="utf-8") as f:
         json.dump(roc_json, f, indent=2, ensure_ascii=False)
-
-    with open(
-        os.path.join(save_dir, "roc_data_test.txt"),
-        "w", encoding="utf-8",
-    ) as f:
+    with open(os.path.join(save_dir, "roc_data_test.txt"), "w", encoding="utf-8") as f:
         f.write("y_true\ty_score\ty_pred\n")
         for yt, ys, yp in zip(y_true_np, y_score_np, y_pred_np):
             f.write(f"{int(yt)}\t{float(ys):.8f}\t{int(yp)}\n")
 
-    # Preserve the original Grad-CAM/LIME visualization call.
     vis_dir = os.path.join(save_dir, "visualizations")
     generate_visualizations(
         model, test_loader, device, vis_dir, model_names,
@@ -670,15 +449,8 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
         args.dataset, is_main=True,
     )
 
-    print("\n" + "=" * 100)
-    print("MEMBERSHIP-LOO ANALYSIS COMPLETED")
-    print(f"Maximum logit reconstruction error: {max_reconstruction_error:.10g}")
-    print(f"Summary: {summary_path}")
-    print(f"Per-sample CSV: {sample_csv}")
-    print(f"Per-model/dimension CSV: {model_csv}")
-    print(f"Full JSON: {json_path}")
-    print("=" * 100)
-
+    print(f"\nAnalysis saved: {json_path}")
+    print(f"Summary saved: {summary_path}")
     return acc, y_true_np, y_score_np
 
 
