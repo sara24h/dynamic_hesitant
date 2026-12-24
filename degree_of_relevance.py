@@ -116,7 +116,7 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             active = (final_weights.squeeze(0) > 1e-4)          # مدل‌هایی که واقعاً اجرا شده‌اند
 
             # loss انسمبل اصلی
-            ensemble_loss = bce_none(output.squeeze(), label_t).item()
+            ensemble_loss = bce_none(output.view(-1), label_t).item()
 
             deltas = np.zeros(len(model_names), dtype=np.float32)
             ind_correct = np.full(len(model_names), np.nan)     # فقط برای مدل‌های فعال مقدار می‌گیرد
