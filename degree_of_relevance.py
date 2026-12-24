@@ -263,21 +263,61 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             json.dump(activation_stats, f, indent=2, ensure_ascii=False)
         print(f"Model activation stats saved: {activation_json_path}")
 
-        # ===== تحلیل LOO برای داور =====
-        contributions_np = np.array(all_contributions)
-        mean_memberships_np = np.array(all_mean_memberships)
-        correct_np = np.array(all_individual_correct)
+        # ============================================================
+        # ===== تحلیل LOO برای داور (نسخهٔ تقویت‌شده) =====
+        # ============================================================
+        contributions_np = np.array(all_contributions)       # (S, N)
+        mean_memberships_np = np.array(all_mean_memberships) # (S, N)
+        correct_np = np.array(all_individual_correct)        # (S, N)
 
-        print(f"\n{'='*90}")
+        def _safe_corr(x, y):
+            """Pearson + Spearman with p-values, robust to degenerate inputs."""
+            x = np.asarray(x, dtype=float)
+            y = np.asarray(y, dtype=float)
+            mask = np.isfinite(x) & np.isfinite(y)
+            x, y = x[mask], y[mask]
+            if len(x) < 3 or np.std(x) < 1e-12 or np.std(y) < 1e-12:
+                return {
+                    "pearson_r": float("nan"), "pearson_p": float("nan"),
+                    "spearman_rho": float("nan"), "spearman_p": float("nan"),
+                    "n": int(len(x)),
+                }
+            try:
+                pr, pp = pearsonr(x, y)
+            except Exception:
+                pr, pp = float("nan"), float("nan")
+            try:
+                sr, sp = spearmanr(x, y)
+            except Exception:
+                sr, sp = float("nan"), float("nan")
+            return {
+                "pearson_r": float(pr), "pearson_p": float(pp),
+                "spearman_rho": float(sr), "spearman_p": float(sp),
+                "n": int(len(x)),
+            }
+
+        print(f"\n{'='*100}")
         print("EMPIRICAL ANALYSIS FOR REVIEWER: Membership / Weight vs. LOO Contribution")
         print("Δ_i = L(y without model i) - L(y)   > 0 means model i reduced ensemble error")
-        print(f"{'='*90}")
+        print(f"{'='*100}")
 
-        analysis = {"models": {}}
+        analysis = {
+            "dataset": args.dataset,
+            "seed": args.seed,
+            "models": {},
+            "overall_pooled": {},
+            "multi_active_only": {},
+            "top1_agreement": {},
+        }
 
-        print(f"\n{'Model':<28} {'Mean Δ (active)':>15} {'Corr(w, Δ)':>12} {'Corr(h̄, Δ)':>12} "
-              f"{'Mean w|Δ>0':>12} {'Mean w|Δ≤0':>12}")
-        print("-" * 100)
+        # ---------- Per-model ----------
+        print(f"\n{'='*100}")
+        print("1) PER-MODEL ANALYSIS (active samples only)")
+        print(f"{'='*100}")
+        print(f"\n{'Model':<22} {'N_act':>6} {'Help%':>7} {'MeanΔ':>9} "
+              f"{'r(w,Δ)':>9} {'p_r':>9} {'ρ(w,Δ)':>9} {'p_ρ':>9} "
+              f"{'r(h̄,Δ)':>9} {'ρ(h̄,Δ)':>9} {'w|Δ>0':>8} {'w|Δ≤0':>8}")
+        print("-" * 130)
 
         for j, name in enumerate(model_names):
             delta = contributions_np[:, j]
@@ -285,63 +325,207 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             hbar = mean_memberships_np[:, j]
 
             valid = ~np.isnan(delta)
-            if valid.sum() < 10:
-                print(f"{name:<28} (too few active samples)")
+            n_valid = int(valid.sum())
+            if n_valid < 10:
+                print(f"{name:<22} {n_valid:>6} (too few active samples)")
                 continue
 
             d_valid = delta[valid]
             w_valid = w[valid]
             h_valid = hbar[valid]
 
-            mean_delta = float(d_valid.mean())
-
-            if d_valid.std() > 1e-8 and w_valid.std() > 1e-8:
-                corr_w, _ = pearsonr(w_valid, d_valid)
-            else:
-                corr_w = float("nan")
-
-            if d_valid.std() > 1e-8 and h_valid.std() > 1e-8:
-                corr_h, _ = pearsonr(h_valid, d_valid)
-            else:
-                corr_h = float("nan")
+            corr_w = _safe_corr(w_valid, d_valid)
+            corr_h = _safe_corr(h_valid, d_valid)
 
             mean_w_pos = float(w_valid[d_valid > 0].mean()) if (d_valid > 0).sum() > 0 else float("nan")
             mean_w_neg = float(w_valid[d_valid <= 0].mean()) if (d_valid <= 0).sum() > 0 else float("nan")
+            pct_helpful = float((d_valid > 0).mean() * 100)
 
-            print(f"{name:<28} {mean_delta:15.5f} {corr_w:12.4f} {corr_h:12.4f} "
-                  f"{mean_w_pos:12.4f} {mean_w_neg:12.4f}")
+            print(f"{name:<22} {n_valid:>6} {pct_helpful:>7.2f} {d_valid.mean():>9.4f} "
+                  f"{corr_w['pearson_r']:>9.4f} {corr_w['pearson_p']:>9.2e} "
+                  f"{corr_w['spearman_rho']:>9.4f} {corr_w['spearman_p']:>9.2e} "
+                  f"{corr_h['pearson_r']:>9.4f} {corr_h['spearman_rho']:>9.4f} "
+                  f"{mean_w_pos:>8.4f} {mean_w_neg:>8.4f}")
 
             analysis["models"][name] = {
-                "mean_delta_active": mean_delta,
-                "corr_weight_vs_delta": float(corr_w),
-                "corr_mean_membership_vs_delta": float(corr_h),
+                "num_active_samples": n_valid,
+                "pct_helpful": pct_helpful,
+                "mean_delta_active": float(d_valid.mean()),
+                "weight_vs_delta": corr_w,
+                "membership_vs_delta": corr_h,
                 "mean_weight_when_helpful": mean_w_pos,
                 "mean_weight_when_not_helpful": mean_w_neg,
-                "num_active_samples": int(valid.sum()),
-                "pct_helpful": float((d_valid > 0).mean() * 100)
             }
 
+        # ---------- Overall pooled ----------
+        print(f"\n{'='*100}")
+        print("2) OVERALL POOLED ANALYSIS (all active (model, sample) pairs)")
+        print(f"{'='*100}")
+
+        all_w_active, all_h_active, all_d_active = [], [], []
+        for j in range(len(model_names)):
+            valid = ~np.isnan(contributions_np[:, j])
+            all_w_active.append(weights_np[valid, j])
+            all_h_active.append(mean_memberships_np[valid, j])
+            all_d_active.append(contributions_np[valid, j])
+
+        all_w_active = np.concatenate(all_w_active) if all_w_active else np.array([])
+        all_h_active = np.concatenate(all_h_active) if all_h_active else np.array([])
+        all_d_active = np.concatenate(all_d_active) if all_d_active else np.array([])
+
+        pooled_w = _safe_corr(all_w_active, all_d_active)
+        pooled_h = _safe_corr(all_h_active, all_d_active)
+
+        print(f"\n  N pairs (model, sample) = {pooled_w['n']}")
+        print(f"  Weight    vs Δ:  Pearson r = {pooled_w['pearson_r']:+.4f} (p={pooled_w['pearson_p']:.2e})  |  "
+              f"Spearman ρ = {pooled_w['spearman_rho']:+.4f} (p={pooled_w['spearman_p']:.2e})")
+        print(f"  h̄         vs Δ:  Pearson r = {pooled_h['pearson_r']:+.4f} (p={pooled_h['pearson_p']:.2e})  |  "
+              f"Spearman ρ = {pooled_h['spearman_rho']:+.4f} (p={pooled_h['spearman_p']:.2e})")
+
+        analysis["overall_pooled"] = {
+            "weight_vs_delta": pooled_w,
+            "membership_vs_delta": pooled_h,
+            "num_pairs": pooled_w["n"],
+        }
+
+        # ---------- Multi-active only (excluding single-model samples) ----------
+        print(f"\n{'='*100}")
+        print("3) MULTI-ACTIVE SAMPLES ONLY (>=2 active models per sample)")
+        print(f"{'='*100}")
+
+        multi_active_idx = [
+            s for s in range(len(contributions_np))
+            if (~np.isnan(contributions_np[s])).sum() >= 2
+        ]
+        print(f"\n  Samples with >=2 active models: {len(multi_active_idx)} / {len(contributions_np)}")
+
+        if len(multi_active_idx) > 0:
+            mw, mh, md = [], [], []
+            for s in multi_active_idx:
+                act = ~np.isnan(contributions_np[s])
+                mw.extend(weights_np[s, act])
+                mh.extend(mean_memberships_np[s, act])
+                md.extend(contributions_np[s, act])
+            mw = np.array(mw); mh = np.array(mh); md = np.array(md)
+
+            multi_w = _safe_corr(mw, md)
+            multi_h = _safe_corr(mh, md)
+
+            print(f"  N pairs (model, sample) = {multi_w['n']}")
+            print(f"  Weight    vs Δ:  Pearson r = {multi_w['pearson_r']:+.4f} (p={multi_w['pearson_p']:.2e})  |  "
+                  f"Spearman ρ = {multi_w['spearman_rho']:+.4f} (p={multi_w['spearman_p']:.2e})")
+            print(f"  h̄         vs Δ:  Pearson r = {multi_h['pearson_r']:+.4f} (p={multi_h['pearson_p']:.2e})  |  "
+                  f"Spearman ρ = {multi_h['spearman_rho']:+.4f} (p={multi_h['spearman_p']:.2e})")
+
+            analysis["multi_active_only"] = {
+                "num_samples": len(multi_active_idx),
+                "weight_vs_delta": multi_w,
+                "membership_vs_delta": multi_h,
+            }
+
+        # ---------- Top-1 agreement ----------
+        print(f"\n{'='*100}")
+        print("4) TOP-1 AGREEMENT (argmax h̄_i == argmax Δ_i) — per sample")
+        print(f"{'='*100}")
+
+        top1_agree = []
+        per_sample_rho = []
+        for s in range(len(contributions_np)):
+            act = ~np.isnan(contributions_np[s])
+            if act.sum() < 2:
+                continue
+            top_h = int(np.argmax(np.where(act, mean_memberships_np[s], -np.inf)))
+            top_d = int(np.argmax(np.where(act, contributions_np[s], -np.inf)))
+            top1_agree.append(top_h == top_d)
+
+            act_idx = np.where(act)[0]
+            try:
+                rho_s, _ = spearmanr(mean_memberships_np[s, act_idx], contributions_np[s, act_idx])
+                if not np.isnan(rho_s):
+                    per_sample_rho.append(rho_s)
+            except Exception:
+                pass
+
+        if top1_agree:
+            top1_pct = 100.0 * np.mean(top1_agree)
+            chance = 100.0 / max(int(np.mean([(~np.isnan(contributions_np[s])).sum() for s in range(len(contributions_np))])), 1)
+            print(f"  N samples (>=2 active): {len(top1_agree)}")
+            print(f"  Top-1 agreement: {top1_pct:.2f}%  (chance for 3-model = 33.3%)")
+            print(f"  Mean per-sample Spearman ρ(h̄, Δ): "
+                  f"{np.mean(per_sample_rho) if per_sample_rho else float('nan'):+.4f}")
+            analysis["top1_agreement"] = {
+                "num_samples": len(top1_agree),
+                "top1_pct": float(top1_pct),
+                "chance_pct": 33.3,
+                "mean_per_sample_spearman": float(np.mean(per_sample_rho)) if per_sample_rho else float("nan"),
+            }
+
+        # ---------- Save JSON ----------
         analysis_path = os.path.join(save_dir, "loo_contribution_analysis.json")
         with open(analysis_path, 'w', encoding='utf-8') as f:
             json.dump(analysis, f, indent=2, ensure_ascii=False)
         print(f"\n✅ LOO contribution analysis saved to: {analysis_path}")
 
+        # ---------- Save clean TXT for reviewer ----------
         txt_path = os.path.join(save_dir, "loo_contribution_summary.txt")
         with open(txt_path, 'w', encoding='utf-8') as f:
-            f.write("Leave-One-Model-Out Contribution Analysis (for reviewer)\n")
+            f.write("="*100 + "\n")
+            f.write("EMPIRICAL ANALYSIS FOR REVIEWER: Membership / Weight vs. LOO Contribution\n")
             f.write("Δ_i = L(ensemble without model i) - L(ensemble)\n")
-            f.write("Positive Δ means the model reduced the ensemble prediction error.\n\n")
-            f.write(f"{'Model':<28} {'Mean Δ':>12} {'Corr(w,Δ)':>12} {'Corr(h̄,Δ)':>12} "
-                    f"{'Mean w|Δ>0':>12} {'Mean w|Δ≤0':>12}\n")
+            f.write("Positive Δ means the model reduced the ensemble prediction error.\n")
+            f.write("="*100 + "\n\n")
+
+            f.write("1) PER-MODEL ANALYSIS (active samples only)\n")
+            f.write("-"*100 + "\n")
+            f.write(f"{'Model':<22} {'N_act':>6} {'Help%':>7} {'MeanΔ':>9} "
+                    f"{'r(w,Δ)':>9} {'ρ(w,Δ)':>9} {'r(h̄,Δ)':>9} {'ρ(h̄,Δ)':>9} "
+                    f"{'w|Δ>0':>8} {'w|Δ≤0':>8}\n")
             f.write("-"*100 + "\n")
             for name, m in analysis["models"].items():
-                f.write(f"{name:<28} {m['mean_delta_active']:12.5f} "
-                        f"{m['corr_weight_vs_delta']:12.4f} "
-                        f"{m['corr_mean_membership_vs_delta']:12.4f} "
-                        f"{m['mean_weight_when_helpful']:12.4f} "
-                        f"{m['mean_weight_when_not_helpful']:12.4f}\n")
+                f.write(f"{name:<22} {m['num_active_samples']:>6} {m['pct_helpful']:>7.2f} "
+                        f"{m['mean_delta_active']:>9.4f} "
+                        f"{m['weight_vs_delta']['pearson_r']:>9.4f} "
+                        f"{m['weight_vs_delta']['spearman_rho']:>9.4f} "
+                        f"{m['membership_vs_delta']['pearson_r']:>9.4f} "
+                        f"{m['membership_vs_delta']['spearman_rho']:>9.4f} "
+                        f"{m['mean_weight_when_helpful']:>8.4f} "
+                        f"{m['mean_weight_when_not_helpful']:>8.4f}\n")
+
+            f.write("\n2) OVERALL POOLED (all active (model, sample) pairs)\n")
+            f.write("-"*100 + "\n")
+            op = analysis["overall_pooled"]
+            f.write(f"N pairs = {op['num_pairs']}\n")
+            f.write(f"Weight vs Δ : Pearson r = {op['weight_vs_delta']['pearson_r']:+.4f} "
+                    f"(p={op['weight_vs_delta']['pearson_p']:.2e}) | "
+                    f"Spearman ρ = {op['weight_vs_delta']['spearman_rho']:+.4f} "
+                    f"(p={op['weight_vs_delta']['spearman_p']:.2e})\n")
+            f.write(f"h̄      vs Δ : Pearson r = {op['membership_vs_delta']['pearson_r']:+.4f} "
+                    f"(p={op['membership_vs_delta']['pearson_p']:.2e}) | "
+                    f"Spearman ρ = {op['membership_vs_delta']['spearman_rho']:+.4f} "
+                    f"(p={op['membership_vs_delta']['spearman_p']:.2e})\n")
+
+            if "multi_active_only" in analysis and analysis["multi_active_only"]:
+                ma = analysis["multi_active_only"]
+                f.write(f"\n3) MULTI-ACTIVE ONLY (>=2 active models per sample, N={ma['num_samples']})\n")
+                f.write("-"*100 + "\n")
+                f.write(f"Weight vs Δ : Pearson r = {ma['weight_vs_delta']['pearson_r']:+.4f} "
+                        f"(p={ma['weight_vs_delta']['pearson_p']:.2e}) | "
+                        f"Spearman ρ = {ma['weight_vs_delta']['spearman_rho']:+.4f} "
+                        f"(p={ma['weight_vs_delta']['spearman_p']:.2e})\n")
+                f.write(f"h̄      vs Δ : Pearson r = {ma['membership_vs_delta']['pearson_r']:+.4f} "
+                        f"(p={ma['membership_vs_delta']['pearson_p']:.2e}) | "
+                        f"Spearman ρ = {ma['membership_vs_delta']['spearman_rho']:+.4f} "
+                        f"(p={ma['membership_vs_delta']['spearman_p']:.2e})\n")
+
+            if "top1_agreement" in analysis and analysis["top1_agreement"]:
+                t1 = analysis["top1_agreement"]
+                f.write(f"\n4) TOP-1 AGREEMENT (N={t1['num_samples']} samples with >=2 active)\n")
+                f.write("-"*100 + "\n")
+                f.write(f"Top-1 agreement: {t1['top1_pct']:.2f}%  (chance = {t1['chance_pct']:.1f}%)\n")
+                f.write(f"Mean per-sample Spearman ρ(h̄, Δ): {t1['mean_per_sample_spearman']:+.4f}\n")
+
         print(f"✅ Clean summary for reviewer response saved to: {txt_path}")
-        print(f"{'='*90}\n")
+        print(f"{'='*100}\n")
 
     output_str = []
     output_str.append("-" * 100)
@@ -408,7 +592,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
         args.dataset, is_main=True)
 
     return acc, y_true_np, y_score_np
-
 
 # ================== MODEL CLASSES ==================
 class MultiModelNormalization(nn.Module):
