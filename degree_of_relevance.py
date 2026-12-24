@@ -10,10 +10,9 @@ import warnings
 import argparse
 import json
 import random
-import time
 import matplotlib.pyplot as plt
 import seaborn as sns
-from scipy.stats import spearmanr, pearsonr   # <-- فقط این خط اضافه شد
+from scipy.stats import spearmanr, pearsonr
 
 #from metrics_utils import plot_roc_and_f1
 from old_dataset_utils import (
@@ -21,7 +20,6 @@ from old_dataset_utils import (
     create_dataloaders, get_sample_info
 )
 from visualization_utils import generate_visualizations
-from efficiency_utils import Stopwatch, summarize_training_times, benchmark_efficiency, print_headline
 
 warnings.filterwarnings("ignore")
 
@@ -48,7 +46,6 @@ def setup_device():
     return device
 
 # ================== UNIFIED FINAL EVALUATION ==================
-# ================== UNIFIED FINAL EVALUATION ==================
 def final_evaluation_unified(model, test_loader, device, save_dir, model_names, args):
   
     model.eval()
@@ -70,9 +67,9 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     all_y_score = []
     all_y_pred = []
     all_model_weights = []
-    all_mean_memberships = []      # میانگین h_ik برای هر مدل
-    all_contributions = []         # Δ_i = LOO contribution
-    all_individual_correct = []    # فقط برای مدل‌های واقعاً اجرا شده
+    all_mean_memberships = []
+    all_contributions = []
+    all_individual_correct = []
 
     print(f"\nRunning Unified Final Evaluation on {num_samples} samples...")
     
@@ -92,67 +89,55 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             label_int = int(label)
             label_t = torch.tensor([float(label_int)], device=device)
 
-            # خروجی کامل مدل
             output, final_weights, memberships, individual_outputs = model(image, return_details=True)
             
-            # احتمال و پیش‌بینی انسمبل
             prob = torch.sigmoid(output.squeeze()).item()
             pred_int = int(prob > 0.5)
 
-            # ذخیره وزن نهایی
-            w = final_weights.squeeze(0).cpu().numpy()          # (N,)
+            w = final_weights.squeeze(0).cpu().numpy()
             all_model_weights.append(w)
 
-            # میانگین membership هر مدل  \(\bar{h}_i\)
-            # memberships shape: (1, N, K)
-            mean_h = memberships.squeeze(0).mean(dim=1).cpu().numpy()  # (N,)
+            mean_h = memberships.squeeze(0).mean(dim=1).cpu().numpy()
             all_mean_memberships.append(mean_h)
 
             # -------------------------------------------------------
             # Leave-One-Model-Out Contribution (Δ_i)
             # -------------------------------------------------------
-            # individual_outputs: (1, N, 1)
-            logits = individual_outputs.squeeze()               # (N,)
-            active = (final_weights.squeeze(0) > 1e-4)          # مدل‌هایی که واقعاً اجرا شده‌اند
+            logits = individual_outputs.squeeze()
+            active = (final_weights.squeeze(0) > 1e-4)
 
-            # loss انسمبل اصلی
-            ensemble_loss = bce_none(output.view(-1), label_t).item()
+            # ✅ FIX: output shape (1,1) → squeeze(-1) → (1,) matches label_t (1,)
+            ensemble_loss = bce_none(output.squeeze(-1), label_t).item()
 
             deltas = np.zeros(len(model_names), dtype=np.float32)
-            ind_correct = np.full(len(model_names), np.nan)     # فقط برای مدل‌های فعال مقدار می‌گیرد
+            ind_correct = np.full(len(model_names), np.nan)
 
             for j in range(len(model_names)):
                 if not active[j]:
-                    # مدل mask شده → contribution تعریف‌شده نیست
                     deltas[j] = np.nan
                     continue
 
-                # correctness فردی (فقط مدل‌های فعال)
                 ind_pred = 1 if logits[j].item() > 0 else 0
                 ind_correct[j] = 1.0 if ind_pred == label_int else 0.0
 
-                # ساخت وزن بدون مدل j
                 w_loo = final_weights.squeeze(0).clone()
                 w_loo[j] = 0.0
                 if w_loo.sum() < 1e-8:
-                    # فقط همین مدل فعال بوده → حذف آن یعنی پیش‌بینی صفر
                     y_loo = torch.tensor([0.0], device=device)
                 else:
                     w_loo = w_loo / w_loo.sum()
                     y_loo = (w_loo * logits).sum().unsqueeze(0)
 
                 loss_loo = bce_none(y_loo, label_t).item()
-                deltas[j] = loss_loo - ensemble_loss          # >0 یعنی مدل j مفید بوده
+                deltas[j] = loss_loo - ensemble_loss
 
             all_contributions.append(deltas)
             all_individual_correct.append(ind_correct)
 
-            # ذخیره برای ROC
             all_y_true.append(label_int)
             all_y_score.append(prob)
             all_y_pred.append(pred_int)
             
-            # Confusion matrix
             if label_int == 1:
                 if pred_int == 1: TP += 1
                 else: FN += 1
@@ -171,7 +156,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     correct_count = TP + TN
     acc = 100.0 * correct_count / total_samples if total_samples > 0 else 0.0
     
-    # معیارهای عملکرد (بدون تغییر)
     precision_real = TP / (TP + FP) if (TP + FP) > 0 else 0
     recall_real    = TP / (TP + FN) if (TP + FN) > 0 else 0
     f1_real        = 2 * precision_real * recall_real / (precision_real + recall_real) if (precision_real + recall_real) > 0 else 0
@@ -185,7 +169,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     macro_f1        = (f1_real + f1_fake) / 2
     balanced_acc = ((recall_real + recall_fake) / 2) * 100
 
-    # Confusion Matrix Plot (بدون تغییر)
     cm = np.array([[TN, FP], [FN, TP]])
     plt.figure(figsize=(8, 6))
     sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
@@ -202,7 +185,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     plt.close()
     print(f"✅ Confusion Matrix saved to: {cm_path}")
     
-    # چاپ نتایج نهایی (بدون تغییر)
     print(f"\n{'='*70}")
     print("FINAL RESULTS")
     print(f"{'='*70}")
@@ -220,7 +202,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     print(f"Incorrect Predictions: {total_samples - correct_count} ({100 - acc:.2f}%)")
     print("="*70)
 
-    # ================== MODEL ACTIVATION STATISTICS (بدون تغییر) ==================
     if len(all_model_weights) > 0:
         weights_np = np.array(all_model_weights)
         
@@ -282,12 +263,10 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             json.dump(activation_stats, f, indent=2, ensure_ascii=False)
         print(f"Model activation stats saved: {activation_json_path}")
 
-        # ============================================================
-        # ===== تحلیل اصلی برای داور: LOO Contribution =====
-        # ============================================================
-        contributions_np = np.array(all_contributions)       # (S, N)
-        mean_memberships_np = np.array(all_mean_memberships) # (S, N)
-        correct_np = np.array(all_individual_correct)        # (S, N)  با NaN برای مدل‌های mask
+        # ===== تحلیل LOO برای داور =====
+        contributions_np = np.array(all_contributions)
+        mean_memberships_np = np.array(all_mean_memberships)
+        correct_np = np.array(all_individual_correct)
 
         print(f"\n{'='*90}")
         print("EMPIRICAL ANALYSIS FOR REVIEWER: Membership / Weight vs. LOO Contribution")
@@ -305,7 +284,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             w = weights_np[:, j]
             hbar = mean_memberships_np[:, j]
 
-            # فقط نمونه‌هایی که مدل واقعاً فعال بوده
             valid = ~np.isnan(delta)
             if valid.sum() < 10:
                 print(f"{name:<28} (too few active samples)")
@@ -317,7 +295,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
 
             mean_delta = float(d_valid.mean())
 
-            # همبستگی‌ها
             if d_valid.std() > 1e-8 and w_valid.std() > 1e-8:
                 corr_w, _ = pearsonr(w_valid, d_valid)
             else:
@@ -328,7 +305,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             else:
                 corr_h = float("nan")
 
-            # میانگین وزن وقتی مدل مفید بوده در مقابل وقتی مفید نبوده
             mean_w_pos = float(w_valid[d_valid > 0].mean()) if (d_valid > 0).sum() > 0 else float("nan")
             mean_w_neg = float(w_valid[d_valid <= 0].mean()) if (d_valid <= 0).sum() > 0 else float("nan")
 
@@ -345,13 +321,11 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
                 "pct_helpful": float((d_valid > 0).mean() * 100)
             }
 
-        # ذخیره
         analysis_path = os.path.join(save_dir, "loo_contribution_analysis.json")
         with open(analysis_path, 'w', encoding='utf-8') as f:
             json.dump(analysis, f, indent=2, ensure_ascii=False)
         print(f"\n✅ LOO contribution analysis saved to: {analysis_path}")
 
-        # نسخه متنی تمیز برای پاسخ داور
         txt_path = os.path.join(save_dir, "loo_contribution_summary.txt")
         with open(txt_path, 'w', encoding='utf-8') as f:
             f.write("Leave-One-Model-Out Contribution Analysis (for reviewer)\n")
@@ -369,7 +343,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
         print(f"✅ Clean summary for reviewer response saved to: {txt_path}")
         print(f"{'='*90}\n")
 
-    # بقیه کد (prediction_log، ROC، visualizations) دقیقاً مثل قبل باقی می‌ماند
     output_str = []
     output_str.append("-" * 100)
     output_str.append("SUMMARY STATISTICS:")
@@ -398,7 +371,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
         f.write("\n".join(output_str))
     print(f"✅ Prediction log saved to: {log_path}")
 
-    # ROC
     print("\nCollecting ROC data (y_true & y_score) ...")
     y_true_np = np.array(all_y_true)
     y_score_np = np.array(all_y_score)
@@ -429,7 +401,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             f.write(f"{int(t)}\t{s:.6f}\t{int(p)}\n")
     print(f"ROC data saved (TXT):  {roc_txt_path}")
 
-    # Visualizations
     vis_dir = os.path.join(save_dir, 'visualizations')
     generate_visualizations(
         model, test_loader, device, vis_dir, model_names,
@@ -501,7 +472,6 @@ class FuzzyHesitantEnsemble(nn.Module):
 
     def train(self, mode=True):
         super().train(mode)
-        # Force base models to remain in eval mode
         for model in self.models:
             model.eval()
         return self
@@ -599,10 +569,6 @@ def evaluate_single_model_exact(model: nn.Module, loader: DataLoader, device: to
 
 @torch.no_grad()
 def evaluate_accuracy_and_loss(model, loader, device, criterion):
-    """
-    محاسبه دقت/خطا + آمار کامل routing — همه از همان loader.
-    برای validation استفاده می‌شود تا همه‌ی معیارها از یک split بیایند.
-    """
     model.eval()
     correct = 0
     total_loss = 0.0
@@ -612,25 +578,23 @@ def evaluate_accuracy_and_loss(model, loader, device, criterion):
     sum_per_model_hesitancy = torch.zeros(num_models, device=device)
     sum_active_models       = torch.zeros(num_models, device=device)
     sum_cumsum_used         = 0
-    active_counts_all       = []          # تعداد مدل‌های فعال per sample
+    active_counts_all       = []
 
     for images, labels in tqdm(loader, desc="Validation"):
         images, labels = images.to(device), labels.to(device).float()
         outputs, weights, memberships, _ = model(images, return_details=True)
 
-        # ---- loss / acc ----
         loss = criterion(outputs.squeeze(1), labels)
         total_loss += loss.item() * images.size(0)
         pred = (outputs.squeeze(1) > 0).long()
         correct += pred.eq(labels.long()).sum().item()
 
-        # ---- routing stats روی همان بچ validation ----
-        per_model_hes = memberships.var(dim=2, unbiased=False)      # (B, M)
+        per_model_hes = memberships.var(dim=2, unbiased=False)
         sum_per_model_hesitancy += per_model_hes.sum(dim=0)
 
-        active_mask = (weights > 1e-4).float()                      # (B, M)
-        num_active_per_sample = active_mask.sum(dim=1)              # (B,)
-        active_counts_all.append(num_active_per_sample.cpu())       # ذخیره برای mean و توزیع
+        active_mask = (weights > 1e-4).float()
+        num_active_per_sample = active_mask.sum(dim=1)
+        active_counts_all.append(num_active_per_sample.cpu())
         sum_cumsum_used += (num_active_per_sample < num_models).sum().item()
         sum_active_models += active_mask.sum(dim=0)
 
@@ -642,18 +606,16 @@ def evaluate_accuracy_and_loss(model, loader, device, criterion):
     cumsum_used_pct       = 100.0 * sum_cumsum_used / total_samples
     per_model_active_pct  = (100.0 * sum_active_models / total_samples).cpu().tolist()
 
-    # ---- میانگین و توزیع تعداد مدل‌های فعال per sample ----
     ac = torch.cat(active_counts_all).long()
     mean_active = ac.float().mean().item()
 
-    # توزیع: برای هر k از 1 تا num_models
     dist_counts = {}
     dist_pcts   = {}
     for k in range(1, num_models + 1):
         if k < num_models:
             cnt = (ac == k).sum().item()
         else:
-            cnt = (ac >= k).sum().item()        # k آخر شامل >=k (در صورت وجود حالت‌های نادر)
+            cnt = (ac >= k).sum().item()
         dist_counts[k] = cnt
         dist_pcts[k]   = 100.0 * cnt / total_samples
 
@@ -672,7 +634,7 @@ def evaluate_accuracy_and_loss(model, loader, device, criterion):
     return acc, avg_loss, stats
 
 
-# ================== TRAINING (Single GPU) ==================
+# ================== TRAINING (Single GPU, بدون زمان‌سنجی) ==================
 def train_hesitant_fuzzy(ensemble_model, train_loader, val_loader, num_epochs, lr,
                         device, save_dir, model_names):
     os.makedirs(save_dir, exist_ok=True)
@@ -691,9 +653,6 @@ def train_hesitant_fuzzy(ensemble_model, train_loader, val_loader, num_epochs, l
         'val_acc': []
     }
 
-    epoch_times, train_times, val_times = [], [], []
-    total_sw = Stopwatch(device).start()
-
     print("="*70)
     print("Training Fuzzy Hesitant Network (Single GPU)")
     print("="*70)
@@ -706,7 +665,6 @@ def train_hesitant_fuzzy(ensemble_model, train_loader, val_loader, num_epochs, l
     print("(all routing statistics below are computed on VALIDATION)\n")
 
     for epoch in range(num_epochs):
-        epoch_sw = Stopwatch(device).start()
         ensemble_model.train()
 
         train_loss = 0.0
@@ -727,17 +685,11 @@ def train_hesitant_fuzzy(ensemble_model, train_loader, val_loader, num_epochs, l
             pred = (outputs.squeeze(1) > 0).long()
             train_correct += pred.eq(labels.long()).sum().item()
 
-        t_train = epoch_sw.stop()
         train_loss = train_loss / total_train_samples
         train_acc  = 100. * train_correct / total_train_samples
 
-        # ---- همه‌ی آمار routing از همین پاس validation ----
-        val_sw = Stopwatch(device).start()
         val_acc, val_loss, vstats = evaluate_accuracy_and_loss(
             ensemble_model, val_loader, device, criterion)
-        t_val = val_sw.stop()
-        t_epoch = epoch_sw.stop()
-        epoch_times.append(t_epoch); train_times.append(t_train); val_times.append(t_val)
         scheduler.step()
 
         history['train_loss'].append(train_loss)
@@ -750,7 +702,6 @@ def train_hesitant_fuzzy(ensemble_model, train_loader, val_loader, num_epochs, l
         print(f"{'='*70}")
         print(f"Train Loss: {train_loss:.4f} | Train Acc: {train_acc:.2f}%")
         print(f"Val Loss: {val_loss:.4f} | Val Acc: {val_acc:.2f}% | LR: {optimizer.param_groups[0]['lr']:.6f}")
-        print(f"Time: epoch {t_epoch:.1f}s (train {t_train:.1f}s | val {t_val:.1f}s)")
 
         print(f"\n{'Hesitancy (Variance) per Model:':^70}")
         print(f"{'-'*70}")
@@ -770,7 +721,6 @@ def train_hesitant_fuzzy(ensemble_model, train_loader, val_loader, num_epochs, l
             print(f"  {'Status:':<30}  ✗ Low efficiency")
         print(f"  {'All models used in:':<30}  {100 - vstats['cumsum_used_pct']:.2f}% of samples")
 
-        # ================== NEW: Active Models per Sample ==================
         print(f"\n{'Active Models per Sample (Validation):':^70}")
         print(f"{'-'*70}")
         print(f"  {'Mean active models:':<30}  {vstats['mean_active']:.2f}")
@@ -806,11 +756,6 @@ def train_hesitant_fuzzy(ensemble_model, train_loader, val_loader, num_epochs, l
 
         print()
 
-    total_time = total_sw.stop()
-    timing = summarize_training_times(epoch_times, train_times, val_times, total_time)
-    print(f"Total training time: {total_time/60:.2f} min "
-          f"(mean epoch: {timing['mean_epoch_time_s']:.1f}s)")
-
     # ================== رسم نمودارهای Loss و Accuracy ==================
     plt.figure(figsize=(14, 6))
 
@@ -838,12 +783,13 @@ def train_hesitant_fuzzy(ensemble_model, train_loader, val_loader, num_epochs, l
     plt.close()
     print(f"✅ Training curves (Loss & Acc) saved to: {curves_path}")
 
-    return best_val_acc, timing
+    # ✅ دیگر timing برنمی‌گردد
+    return best_val_acc
+
 
 # ================== MAIN FUNCTION ==================
 def main():
     parser = argparse.ArgumentParser(description="Optimized Fuzzy Hesitant Ensemble Training (Single GPU)")
-    # آرگومان‌های اصلی
     parser.add_argument('--epochs', type=int, default=30)
     parser.add_argument('--lr', type=float, default=0.0001)
     parser.add_argument('--batch_size', type=int, default=32)
@@ -854,12 +800,10 @@ def main():
     parser.add_argument('--save_dir', type=str, default='./output')
     parser.add_argument('--seed', type=int, default=42)
     
-    # آرگومان‌های مدل
     parser.add_argument('--num_memberships', type=int, default=3)
     parser.add_argument('--cum_weight_threshold', type=float, default=0.9)
     parser.add_argument('--hesitancy_threshold', type=float, default=0.2)
     
-    # آرگومان‌های ویژوالایزیشن
     parser.add_argument('--num_grad_cam_samples', type=int, default=5)
     parser.add_argument('--num_lime_samples', type=int, default=5)
     
@@ -870,9 +814,7 @@ def main():
 
     set_seed(args.seed)
     
-    # تنظیم دستگاه تک‌GPU
     device = setup_device()
-    pipeline_sw = Stopwatch(device).start()
 
     print("="*70)
     print(f"OPTIMIZED FUZZY HESITANT ENSEMBLE TRAINING")
@@ -884,7 +826,6 @@ def main():
     print(f"Models: {len(args.model_paths)}")
     print("="*70 + "\n")
 
-    # نرمالیزیشن
     DEFAULT_MEANS = [(0.5207, 0.4258, 0.3806), (0.4460, 0.3622, 0.3416), (0.4668, 0.3816, 0.3414)]
     DEFAULT_STDS = [(0.2490, 0.2239, 0.2212), (0.2057, 0.1849, 0.1761), (0.2410, 0.2161, 0.2081)]
     
@@ -911,7 +852,6 @@ def main():
     total = sum(p.numel() for p in ensemble.parameters())
     print(f"Total params: {total:,} | Trainable: {trainable:,} | Frozen: {total-trainable:,}\n")
 
-    # استفاده از دیتالودرهای غیرتوزیع‌شده
     train_loader, val_loader, test_loader = create_dataloaders(
         args.data_dir, args.batch_size, dataset_type=args.dataset,
         is_distributed=False, seed=args.seed, is_main=True)
@@ -932,19 +872,18 @@ def main():
     print(f"\nBest Single: Model {best_idx+1} ({MODEL_NAMES[best_idx]}) → {best_single:.2f}%")
     print("="*70)
 
-    best_val_acc, train_timing = train_hesitant_fuzzy(
+    # ✅ دیگر timing برنمی‌گردد
+    best_val_acc = train_hesitant_fuzzy(
         ensemble, train_loader, val_loader,
         args.epochs, args.lr, device, args.save_dir, MODEL_NAMES
     )
 
-    # لود بهترین مدل
     ckpt_path = os.path.join(args.save_dir, 'best_hesitant_fuzzy.pt')
     if os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location=device)
         ensemble.hesitant_fuzzy.load_state_dict(ckpt['hesitant_state_dict'])
         print("Best model loaded.\n")
 
-        # چاپ آمار routing در بهترین epoch
         if 'val_routing_stats' in ckpt:
             vs = ckpt['val_routing_stats']
             print("="*70)
@@ -963,18 +902,11 @@ def main():
     print("FINAL ENSEMBLE EVALUATION")
     print("="*70)
 
-    # بنچمارک Latency / Throughput (قبل از ارزیابی نهایی)
-    efficiency = benchmark_efficiency(ensemble, test_loader, device, MODEL_NAMES,
-                                  latency_samples=min(300, len(test_loader.dataset)))
-    efficiency['training_time'] = train_timing
-    print_headline(efficiency)
+    # ✅ حذف benchmark_efficiency و print_headline
 
-    # ارزیابی یکپارچه نهایی
-    eval_sw = Stopwatch(device).start()
     final_acc, y_true, y_scores = final_evaluation_unified(
         ensemble, test_loader, device, args.save_dir, MODEL_NAMES, args
     )
-    final_eval_time = eval_sw.stop()
 
     print("\n" + "="*70)
     print("FINAL COMPARISON")
@@ -984,7 +916,6 @@ def main():
     print(f"Improvement: {final_acc - best_single:+.2f}%")
     print("="*70)
 
-    # ذخیره نتایج JSON
     final_results = {
         'seed': args.seed,
         'method': 'Fuzzy_Hesitant',
@@ -1003,12 +934,7 @@ def main():
         'seed': args.seed
     }, os.path.join(args.save_dir, 'final_ensemble_model.pt'))
 
-    # ذخیره گزارش کارایی (Latency / Throughput / Computational time)
-    efficiency['final_evaluation_time_s'] = final_eval_time   # شامل Grad-CAM/LIME است؛ زمان inference نیست
-    efficiency['total_pipeline_time_s'] = pipeline_sw.stop()
-    with open(os.path.join(args.save_dir, 'efficiency_report.json'), 'w') as f:
-        json.dump(efficiency, f, indent=2)
-    print(f"Efficiency report saved: {os.path.join(args.save_dir, 'efficiency_report.json')}")
+    # ✅ حذف efficiency_report.json و pipeline_sw.stop()
 
 if __name__ == "__main__":
     main()
