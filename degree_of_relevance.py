@@ -56,6 +56,42 @@ from tqdm import tqdm
 
 from relevance_analysis import analyse
 
+def relevance_eval_on_loader(model, loader, device, save_dir, model_names, args, tag):
+    """استخراج O، h، y از یک dataloader و اجرای Shapley analysis."""
+    model.eval()
+    O_all, h_all, y_all = [], [], []
+    with torch.no_grad():
+        for images, labels in tqdm(loader, desc=f"Extract ({tag})"):
+            images = images.to(device)
+            labels = labels.to(device)
+            _, _, memberships, _ = model(images, return_details=True)
+            logits = []
+            for j in range(model.num_models):
+                x_n = model.normalizations(images, j)
+                o = model.models[j](x_n)
+                if isinstance(o, (tuple, list)):
+                    o = o[0]
+                logits.append(o.reshape(-1))
+            O_all.append(torch.stack(logits, dim=1).cpu().numpy())
+            h_all.append(memberships.cpu().numpy())
+            y_all.append(labels.cpu().numpy())
+
+    npz_path = os.path.join(save_dir, f"{args.dataset}_seed{args.seed}_{tag}.npz")
+    np.savez(npz_path,
+             O=np.concatenate(O_all),
+             h=np.concatenate(h_all),
+             y=np.concatenate(y_all).astype(float),
+             alpha=model.hesitant_fuzzy.aggregation_weights.detach().cpu().numpy(),
+             tau=model.hesitancy_threshold,
+             T=model.cum_weight_threshold)
+
+    results = {k: float(v) for k, v in analyse(npz_path).items()}
+    print(f"\n=== RELEVANCE ANALYSIS ({tag.upper()} SET) ===")
+    for key, value in results.items():
+        print(f"{key:48s} {value:.4f}")
+    with open(npz_path.replace(".npz", "_relevance.json"), 'w', encoding='utf-8') as f:
+        json.dump(results, f, indent=2)
+    return results
 
 def final_evaluation_unified(model, test_loader, device, save_dir, model_names, args):
     """Test-set evaluation + membership-vs-contribution analysis (see relevance_analysis.py)."""
@@ -581,7 +617,8 @@ def main():
     parser.add_argument('--num_memberships', type=int, default=3)
     parser.add_argument('--cum_weight_threshold', type=float, default=0.9)
     parser.add_argument('--hesitancy_threshold', type=float, default=0.2)
-    
+    parser.add_argument('--analyze_train', action='store_true',
+                    help="همچنین relevance analysis روی train set")
     parser.add_argument('--num_grad_cam_samples', type=int, default=5)
     parser.add_argument('--num_lime_samples', type=int, default=5)
     
@@ -660,6 +697,9 @@ def main():
     if os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location=device)
         ensemble.hesitant_fuzzy.load_state_dict(ckpt['hesitant_state_dict'])
+        if args.analyze_train:
+            relevance_eval_on_loader(ensemble, train_loader, device,
+                              args.save_dir, MODEL_NAMES, args, "train")
         print("Best model loaded.\n")
 
         if 'val_routing_stats' in ckpt:
