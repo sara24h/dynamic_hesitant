@@ -81,7 +81,7 @@ def analyse(path, n_perm=2000, seed=0):
     res = {}
 
     # ---- Sanity check: accuracy must match training ----
-    res["CHECK HFDE accuracy"] = float((((wm * O).sum(1) > 0) == y).mean())
+    res["CHECK HFDE accuracy (must match your code)"] = float((((wm * O).sum(1) > 0) == y).mean())
 
     # ---- Contributions ----
     phi_uniform = shapley(O, y)            # non-circular reference
