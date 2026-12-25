@@ -90,7 +90,31 @@ def argmax_perm_test(wm, phi, y, n_perm=2000, seed=0):
         null[k], _, _ = argmax_agreement(w_perm, phi)
     p = (1 + (null >= real).sum()) / (1 + n_perm)
     return real, chance, float(null.mean()), float(p), n
+    
+def loo_contribution(wm, O, y):
+    """ACTUAL contribution: leave-one-out BCE change under deployed HFDE weights.
+    Positive = model i reduced loss (removing it increases loss).
+    Circular by design (weights trained to reduce loss) — disclose."""
+    n, N = O.shape
+    loss_full = bce((wm * O).sum(1), y)
+    contrib = np.zeros((n, N))
+    for i in range(N):
+        w_other = wm.copy()
+        w_other[:, i] = 0.0
+        denom = w_other.sum(1, keepdims=True)
+        w_norm = np.where(denom > 1e-12, w_other / denom, 0.0)
+        contrib[:, i] = bce((w_norm * O).sum(1), y) - loss_full
+    return contrib
 
+
+def spearman_perm(x, y, n_perm=2000, seed=0):
+    """One-sided permutation test for H1: Spearman(x, y) > 0."""
+    rho = spearmanr(x, y)[0]
+    rng = np.random.default_rng(seed)
+    null = np.array([spearmanr(x[rng.permutation(len(x))], y)[0]
+                     for _ in range(n_perm)])
+    p = (1 + (null >= rho).sum()) / (1 + n_perm)
+    return float(rho), float(p)
 
 def analyse(path, n_perm=2000, seed=0):
     d = np.load(path)
@@ -105,6 +129,20 @@ def analyse(path, n_perm=2000, seed=0):
 
     wm = w * m / (w * m).sum(1, keepdims=True)
     res["CHECK HFDE accuracy (must match your code)"] = (((wm * O).sum(1) > 0) == y).mean()
+        # ===== ACTUAL contribution (LOO) vs membership =====
+    phi_loo = loo_contribution(wm, O, y)
+
+    for i in range(N):
+        r_loo, p_loo = spearman_perm(h[:, i, 0], phi_loo[:, i], n_perm, seed + i)
+        r_uni, p_uni = spearman_perm(h[:, i, 0], phi[:, i], n_perm, seed + 100 + i)
+        res[f"M{i+1} Spearman(h_1, LOO_actual)"] = r_loo
+        res[f"M{i+1} p(h_1, LOO_actual)"] = p_loo
+        res[f"M{i+1} Spearman(h_1, Shapley_uniform)"] = r_uni
+        res[f"M{i+1} p(h_1, Shapley_uniform)"] = p_uni
+
+        r_w, p_w = spearman_perm(wm[:, i], phi_loo[:, i], n_perm, seed + 200 + i)
+        res[f"M{i+1} Spearman(w_final, LOO_actual)"] = r_w
+        res[f"M{i+1} p(w_final, LOO_actual)"] = p_w
 
     # 1) within-model association: score vs contribution
     for i in range(N):
