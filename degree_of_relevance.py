@@ -698,8 +698,8 @@ def main():
         ckpt = torch.load(ckpt_path, map_location=device)
         ensemble.hesitant_fuzzy.load_state_dict(ckpt['hesitant_state_dict'])
         if args.analyze_train:
-            relevance_eval_on_loader(ensemble, train_loader, device,
-                              args.save_dir, MODEL_NAMES, args, "train")
+            relevance_eval_on_loader(ensemble, val_loader, device,
+                                      args.save_dir, MODEL_NAMES, args, "val")
         print("Best model loaded.\n")
 
         if 'val_routing_stats' in ckpt:
