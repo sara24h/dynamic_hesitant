@@ -222,8 +222,6 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
 
     return acc, y_true, y_score
 
-
-
 # ================== MODEL CLASSES ==================
 class MultiModelNormalization(nn.Module):
     def __init__(self, means: List[Tuple[float]], stds: List[Tuple[float]]):
@@ -698,8 +696,10 @@ def main():
         ckpt = torch.load(ckpt_path, map_location=device)
         ensemble.hesitant_fuzzy.load_state_dict(ckpt['hesitant_state_dict'])
         if args.analyze_train:
-            relevance_eval_on_loader(ensemble, val_loader, device,
-                                      args.save_dir, MODEL_NAMES, args, "val")
+            relevance_eval_on_loader(ensemble, train_loader, device,
+                                      args.save_dir, MODEL_NAMES, args, "train")
+            relevance_eval_on_loader(ensemble, test_loader, device,
+                                      args.save_dir, MODEL_NAMES, args, "test")
         print("Best model loaded.\n")
 
         if 'val_routing_stats' in ckpt:
@@ -752,7 +752,6 @@ def main():
         'seed': args.seed
     }, os.path.join(args.save_dir, 'final_ensemble_model.pt'))
 
-    # ✅ حذف efficiency_report.json و pipeline_sw.stop()
 
 if __name__ == "__main__":
     main()
