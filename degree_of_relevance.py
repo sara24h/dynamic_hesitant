@@ -45,6 +45,32 @@ def setup_device():
         print("WARNING: CUDA not available, using CPU")
     return device
 
+
+# --- ADDITIVE: at the top of your training script ---
+from membership_collapse_analysis import MembershipCollapseMonitor
+
+# --- ADDITIVE: right before the training loop ---
+collapse_monitor = MembershipCollapseMonitor(
+    save_dir="./collapse_analysis",
+    dataset_name=args.dataset,      # e.g. "FR-Hard"
+    num_models=getattr(model, "num_models", 3),
+    num_memberships=3,
+    record_every=1,                 # or 5/10 for very long runs
+    lite_interval=None,             # set to 10 for 200-epoch FR-Hard
+)
+
+# --- ADDITIVE: inside the training loop, *after* the validation step ---
+# The original code already runs validation here; just add ONE line:
+collapse_monitor.record(epoch, model, val_loader, device)
+
+# --- ADDITIVE: after training finishes ---
+collapse_monitor.save()
+collapse_monitor.plot_evolution()
+collapse_monitor.plot_violin(model, val_loader, device)
+collapse_monitor.export_latex(
+    out_tex=f"./collapse_analysis/{args.dataset}_membership_tables.tex"
+)
+
 # ================== UNIFIED FINAL EVALUATION ==================
 import os
 import json
