@@ -89,9 +89,10 @@ def analyse(path, n_perm=2000, seed=0):
 
     # ---- Evidence for the claim: h_1 vs contribution ----
     for i in range(N):
-        r, p = spearman_perm(h[:, i, 0], phi_uniform[:, i], n_perm, seed + i)
-        res[f"M{i+1} rho(h_1, Shapley_uniform)"] = r
-        res[f"M{i+1} p(h_1, Shapley_uniform)"] = p
+        for k in range(h.shape[2]):
+            r, p = spearman_perm(h[:, i, k], phi_uniform[:, i], n_perm, seed + i*10 + k)
+            res[f"M{i+1} h_{k+1} rho(Shapley_uniform)"] = r
+            res[f"M{i+1} h_{k+1} p(Shapley_uniform)"] = p
 
         r, p = spearman_perm(h[:, i, 0], phi_loo[:, i], n_perm, seed + 100 + i)
         res[f"M{i+1} rho(h_1, LOO_actual)"] = r
