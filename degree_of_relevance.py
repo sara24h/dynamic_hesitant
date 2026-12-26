@@ -13,6 +13,7 @@ import random
 import matplotlib.pyplot as plt
 import seaborn as sns
 from scipy.stats import spearmanr, pearsonr
+from membership_collapse_analysis import MembershipCollapseMonitor
 
 #from metrics_utils import plot_roc_and_f1
 from old_dataset_utils import (
@@ -44,32 +45,6 @@ def setup_device():
         device = torch.device('cpu')
         print("WARNING: CUDA not available, using CPU")
     return device
-
-
-# --- ADDITIVE: at the top of your training script ---
-from membership_collapse_analysis import MembershipCollapseMonitor
-
-# --- ADDITIVE: right before the training loop ---
-collapse_monitor = MembershipCollapseMonitor(
-    save_dir="./collapse_analysis",
-    dataset_name=args.dataset,      # e.g. "FR-Hard"
-    num_models=getattr(model, "num_models", 3),
-    num_memberships=3,
-    record_every=1,                 # or 5/10 for very long runs
-    lite_interval=None,             # set to 10 for 200-epoch FR-Hard
-)
-
-# --- ADDITIVE: inside the training loop, *after* the validation step ---
-# The original code already runs validation here; just add ONE line:
-collapse_monitor.record(epoch, model, val_loader, device)
-
-# --- ADDITIVE: after training finishes ---
-collapse_monitor.save()
-collapse_monitor.plot_evolution()
-collapse_monitor.plot_violin(model, val_loader, device)
-collapse_monitor.export_latex(
-    out_tex=f"./collapse_analysis/{args.dataset}_membership_tables.tex"
-)
 
 # ================== UNIFIED FINAL EVALUATION ==================
 import os
@@ -474,7 +449,7 @@ def evaluate_accuracy_and_loss(model, loader, device, criterion):
 
 # ================== TRAINING (Single GPU, بدون زمان‌سنجی) ==================
 def train_hesitant_fuzzy(ensemble_model, train_loader, val_loader, num_epochs, lr,
-                        device, save_dir, model_names):
+                        device, save_dir, model_names, collapse_monitor=None):
     os.makedirs(save_dir, exist_ok=True)
     hesitant_net = ensemble_model.hesitant_fuzzy
     optimizer = torch.optim.AdamW(hesitant_net.parameters(), lr=lr, weight_decay=1e-4)
@@ -529,6 +504,8 @@ def train_hesitant_fuzzy(ensemble_model, train_loader, val_loader, num_epochs, l
         val_acc, val_loss, vstats = evaluate_accuracy_and_loss(
             ensemble_model, val_loader, device, criterion)
         scheduler.step()
+        if collapse_monitor is not None:
+            collapse_monitor.record(epoch + 1, ensemble_model, val_loader, device)
 
         history['train_loss'].append(train_loss)
         history['val_loss'].append(val_loss)
@@ -711,10 +688,29 @@ def main():
     print(f"\nBest Single: Model {best_idx+1} ({MODEL_NAMES[best_idx]}) → {best_single:.2f}%")
     print("="*70)
 
-    # ✅ دیگر timing برنمی‌گردد
+        # --- ADDITIVE: membership collapse monitor (reviewer request) ---
+    collapse_save_dir = os.path.join(args.save_dir, "collapse_analysis")
+    collapse_monitor = MembershipCollapseMonitor(
+        save_dir=collapse_save_dir,
+        dataset_name=args.dataset,
+        num_models=ensemble.num_models,
+        num_memberships=args.num_memberships,
+        record_every=1,
+        lite_interval=(10 if args.epochs > 50 else None),
+    )
+    
     best_val_acc = train_hesitant_fuzzy(
         ensemble, train_loader, val_loader,
-        args.epochs, args.lr, device, args.save_dir, MODEL_NAMES
+        args.epochs, args.lr, device, args.save_dir, MODEL_NAMES,
+        collapse_monitor=collapse_monitor,)
+
+    # --- ADDITIVE: save plots and LaTeX tables after training ---
+    collapse_monitor.save()
+    collapse_monitor.plot_evolution()
+    collapse_monitor.plot_violin(ensemble, val_loader, device)
+    collapse_monitor.export_latex(
+        out_tex=os.path.join(collapse_save_dir,
+                             f"{args.dataset}_membership_tables.tex")
     )
 
     ckpt_path = os.path.join(args.save_dir, 'best_hesitant_fuzzy.pt')
