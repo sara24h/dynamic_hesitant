@@ -130,9 +130,8 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
                     target_layer = model.layer4[2].conv3
                     gradcam = GradCAM(model, target_layer)
 
-                    # استفاده از تصویر نرمالایز شده برای GradCAM
-                    x_n = image.clone()
-                    x_n.requires_grad_(True)                        
+                    x_n = local_ensemble.normalizations(image, i)
+                    x_n.requires_grad_(True)                      
                     model_out = model(x_n)
                     if isinstance(model_out, (tuple, list)):
                         model_out = model_out[0]
@@ -163,24 +162,16 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
                 print(f"  GradCAM error: {e}")
 
         # ---------- LIME ----------
+        # ---------- LIME ----------
         if idx < num_lime and img_np_uint8 is not None:
             try:
-                # برای LIME از تصویر خام استفاده می‌کنیم و داخل predict_fn آن را نرمالایز می‌کنیم
-                means = [local_ensemble.normalizations.get_buffer(f'mean_{i}').squeeze().cpu().numpy() for i in range(local_ensemble.num_models)]
-                stds = [local_ensemble.normalizations.get_buffer(f'std_{i}').squeeze().cpu().numpy() for i in range(local_ensemble.num_models)]
-                
                 def predict_fn(images):
                     batch = torch.from_numpy(images.transpose(0, 3, 1, 2)).float().to(device) / 255.0
-                    # نرمالایز کردن با پارامترهای مدل اول (به عنوان تقریب برای LIME)
-                    mean = torch.tensor(means[0]).view(1, 3, 1, 1).to(device)
-                    std = torch.tensor(stds[0]).view(1, 3, 1, 1).to(device)
-                    batch_norm = (batch - mean) / std
-                    
                     with torch.no_grad():
-                        outputs, _ = ensemble(batch_norm)
+                        outputs, _ = ensemble(batch)
                         probs = torch.sigmoid(outputs).cpu().numpy()
                     return np.hstack([1 - probs, probs])
-
+        
                 explainer = lime_image.LimeImageExplainer()
                 explanation = explainer.explain_instance(
                     img_np_uint8, predict_fn, top_labels=1, hide_color=0, num_samples=100)
@@ -188,7 +179,7 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
                     explanation.top_labels[0], positive_only=True, num_features=10, hide_rest=True)
                 lime_img = mark_boundaries(temp / 255.0, mask)
                 lime_img = cv2.resize(lime_img, (256, 256))
-                
+        
                 plt.figure(figsize=(10, 10))
                 plt.imshow(lime_img)
                 plt.title(f"LIME\nTrue: {'real' if true_label == 1 else 'fake'} | Pred: {'real' if pred_val == 1 else 'fake'}")
@@ -196,7 +187,7 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
                 plt.savefig(os.path.join(dirs['lime'], filename), bbox_inches='tight', dpi=200)
                 plt.close()
                 print(f"  LIME saved")
-
+        
                 # Combined
                 if idx < num_gradcam and 'overlay' in locals():
                     fig, axes = plt.subplots(1, 3, figsize=(20, 6))
