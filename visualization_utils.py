@@ -12,6 +12,7 @@ import random
 from lime import lime_image
 from skimage.segmentation import mark_boundaries
 from torchvision import transforms
+import json
 
 def get_sample_info(dataset, index):
     if hasattr(dataset, 'samples'):
@@ -54,7 +55,7 @@ class GradCAM:
 
 # ================== VISUALIZATION FUNCTIONS ==================
 def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
-                           num_gradcam, num_lime, dataset_type, is_main):
+                           num_gradcam, num_lime, dataset_type, is_main, args=None):
     if not is_main:
         return
     print("="*70)
@@ -70,19 +71,43 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
     for model in local_ensemble.models:
         model.eval()
 
-    # ✅ FIX 1: استفاده مستقیم از test_dataset که ترنسفورم‌های صحیح (Resize/Normalize) را دارد
+    # ✅ FIX 1: استفاده مستقیم از test_dataset که ترنسفورم‌های صحیح دارد
     test_dataset = test_loader.dataset
     total_samples = len(test_dataset)
-    vis_count = min(max(num_gradcam, num_lime), total_samples)
-    if vis_count == 0:
+    
+    # ✅ FIX 2: استخراج دقیق ایندکس خطاها از فایل JSON (به جای random.sample)
+    if args and hasattr(args, 'save_dir'):
+        roc_path = os.path.join(args.save_dir, 'roc_data_test.json')
+        if os.path.exists(roc_path):
+            with open(roc_path, 'r') as f:
+                roc_data = json.load(f)
+            
+            y_true = np.array(roc_data['y_true'])
+            y_pred = np.array(roc_data['y_pred'])
+            
+            fp_indices = np.where((y_true == 0) & (y_pred == 1))[0].tolist()  
+            fn_indices = np.where((y_true == 1) & (y_pred == 0))[0].tolist() 
+            
+            print(f"Found {len(fp_indices)} FP and {len(fn_indices)} FN samples from roc_data_test.json")
+            
+            # ترکیب خطاها برای ویژوالایزیشن
+            vis_indices = fp_indices[:num_gradcam] + fn_indices[:num_lime]
+        else:
+            print(f"WARNING: {roc_path} not found. Falling back to random sampling.")
+            vis_count = min(max(num_gradcam, num_lime), total_samples)
+            vis_indices = random.sample(range(total_samples), vis_count)
+    else:
+        print("WARNING: args or save_dir not provided. Falling back to random sampling.")
+        vis_count = min(max(num_gradcam, num_lime), total_samples)
+        vis_indices = random.sample(range(total_samples), vis_count)
+
+    if len(vis_indices) == 0:
         print("No samples for visualization.")
         return
 
-    vis_indices = random.sample(range(total_samples), vis_count)
-    
     for idx, sample_idx in enumerate(vis_indices):
         try:
-            # دریافت تصویر نرمالایز شده و لیبل (دقیقاً همان چیزی که مدل در ارزیابی اصلی می‌بیند)
+            # دریافت تصویر نرمالایز شده و لیبل
             image, label_int = test_dataset[sample_idx]
             
             # دریافت مسیر فایل و لیبل واقعی از دیتاست خام
@@ -102,7 +127,7 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
         with torch.no_grad():
             output, weights, _, _ = ensemble(image, return_details=True)
         
-        # ✅ FIX 2: منطق پیش‌بینی دقیقاً مطابق با final_evaluation_unified
+        # ✅ FIX 3: منطق پیش‌بینی دقیقاً مطابق با final_evaluation_unified
         pred_val = 1 if output.squeeze().item() > 0 else 0
         print(f"  Pred: {'real' if pred_val == 1 else 'fake'}")
 
@@ -161,7 +186,6 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
             except Exception as e:
                 print(f"  GradCAM error: {e}")
 
-        # ---------- LIME ----------
         # ---------- LIME ----------
         if idx < num_lime and img_np_uint8 is not None:
             try:
