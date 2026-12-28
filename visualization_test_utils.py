@@ -50,7 +50,7 @@ def overlay_heatmap(img, cam, alpha=0.4):
     return np.clip(alpha * heat + (1 - alpha) * img, 0, 1)
 
 
-def lime_explanation(net, img_u8, device, seed, num_samples=1000):
+def lime_explanation(net, img_u8, device, seed, num_samples=100):
     def predict_fn(images):
         batch = torch.from_numpy(images.transpose(0, 3, 1, 2)).float().to(device) / 255.0
         with torch.no_grad():
