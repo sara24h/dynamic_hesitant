@@ -103,8 +103,48 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
     ensemble.eval()
     net = ensemble.module if hasattr(ensemble, 'module') else ensemble
     test_ds = test_loader.dataset   # keeps the test transform
-    selected = select_test_samples(args.save_dir, len(test_ds), n_per_group, args.seed)
+    
+    # ──────────────────────────────────────────────────────────────
+    # انتخاب نمونه‌ها: ترکیب forced_indices + نمونه‌های تصادفی
+    # ──────────────────────────────────────────────────────────────
+    forced = getattr(test_ds, 'forced_indices', [])
+    
+    if forced:
+        # ابتدا ایندکس‌های اجباری را پیدا کن
+        forced_local_indices = []
+        for global_idx in forced:
+            if global_idx in test_ds.indices:
+                local_idx = test_ds.indices.index(global_idx)
+                forced_local_indices.append(local_idx)
+            else:
+                print(f"  WARNING: forced index {global_idx} not in test set, skipping")
+        
+        print(f"  Forced samples: {len(forced_local_indices)}")
+        
+        # سپس نمونه‌های تصادفی را انتخاب کن (به جز forced)
+        random_selected = select_test_samples(
+            args.save_dir, len(test_ds), n_per_group, args.seed
+        )
+        
+        # حذف تکراری‌ها (اگر forced در random باشد)
+        forced_set = set(forced_local_indices)
+        random_selected = [(g, i) for g, i in random_selected if i not in forced_set]
+        
+        # ترکیب: ابتدا forced، سپس random
+        selected = [('forced', i) for i in forced_local_indices] + random_selected
+        
+        print(f"  Total selected: {len(selected)} "
+              f"(forced: {len(forced_local_indices)}, random: {len(random_selected)})")
+    else:
+        # حالت عادی: فقط نمونه‌های تصادفی
+        selected = select_test_samples(
+            args.save_dir, len(test_ds), n_per_group, args.seed
+        )
+        print(f"  Total selected: {len(selected)} (all random)")
 
+    # ──────────────────────────────────────────────────────────────
+    # تولید ویژوالایزیشن
+    # ──────────────────────────────────────────────────────────────
     log = []
     for group, i in selected:
         image, label = test_ds[i]
