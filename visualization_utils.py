@@ -172,9 +172,9 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
                     img_h, img_w = img_np_uint8.shape[:2]
                     combined_cam_resized = cv2.resize(combined_cam, (img_w, img_h))
                     heatmap = cv2.applyColorMap(np.uint8(255 * combined_cam_resized), cv2.COLORMAP_JET)
+                    heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)  # ✅ تبدیل BGR به RGB
                     heatmap = np.float32(heatmap) / 255
                     overlay = heatmap * 0.4 + (img_np_uint8 / 255.0) * 0.6
-                    overlay = np.clip(overlay, 0, 1)
 
                     plt.figure(figsize=(10, 10))
                     plt.imshow(overlay)
