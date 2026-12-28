@@ -318,7 +318,7 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     generate_visualizations(
         model, test_loader, device, vis_dir, model_names,
         args.num_grad_cam_samples, args.num_lime_samples,
-        args.dataset, is_main=True)
+        args.dataset, is_main=True,args=args)
 
     return acc, y_true_np, y_score_np
 
