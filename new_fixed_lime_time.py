@@ -316,9 +316,17 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     # ویژوالایزیشن
     vis_dir = os.path.join(save_dir, 'visualizations')
     generate_visualizations(
-        model, test_loader, device, vis_dir, model_names,
-        args.num_grad_cam_samples, args.num_lime_samples,
-        args.dataset, is_main=True, args=args)
+        ensemble=model,
+        test_loader=test_loader,
+        device=device,
+        vis_dir=vis_dir,
+        model_names=model_names,
+        num_gradcam=args.num_grad_cam_samples,
+        num_lime=args.num_lime_samples,
+        dataset_type=args.dataset,
+        is_main=True,
+        args=args
+    )
 
     return acc, y_true_np, y_score_np
 
