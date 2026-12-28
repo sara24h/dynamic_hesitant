@@ -78,10 +78,16 @@ def select_test_samples(save_dir, num_samples_in_test, n_per_group, seed):
 
     rng = random.Random(seed)
     selected = []
+    
+    # اگر n_per_group >= تعداد کل، همه را انتخاب کن
     for group, t, p in [('TN', 0, 0), ('TP', 1, 1), ('FP', 0, 1), ('FN', 1, 0)]:
         ids = [i for i, pair in enumerate(pairs) if pair == (t, p)]
         print(f"  {group}: {len(ids)} test samples")
-        selected += [(group, i) for i in rng.sample(ids, min(n_per_group, len(ids)))]
+        
+        # اگر n_per_group خیلی بزرگ باشد، همه را انتخاب کن
+        num_to_select = min(n_per_group, len(ids))
+        selected += [(group, i) for i in rng.sample(ids, num_to_select)]
+    
     return selected
 
 
@@ -102,31 +108,32 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
 
     ensemble.eval()
     net = ensemble.module if hasattr(ensemble, 'module') else ensemble
-    test_ds = test_loader.dataset   # keeps the test transform
+    test_ds = test_loader.dataset
     
-    # ──────────────────────────────────────────────────────────────
+    # ═══════════════════════════════════════════════════════════════
     # انتخاب نمونه‌ها: ترکیب forced_indices + نمونه‌های تصادفی
-    # ──────────────────────────────────────────────────────────────
+    # ═══════════════════════════════════════════════════════════════
     forced = getattr(test_ds, 'forced_indices', [])
     
     if forced:
         # ابتدا ایندکس‌های اجباری را پیدا کن
         forced_local_indices = []
         for global_idx in forced:
-            if global_idx in test_ds.indices:
-                local_idx = test_ds.indices.index(global_idx)
-                forced_local_indices.append(local_idx)
+            if hasattr(test_ds, 'indices'):
+                if global_idx in test_ds.indices:
+                    local_idx = test_ds.indices.index(global_idx)
+                    forced_local_indices.append(local_idx)
             else:
-                print(f"  WARNING: forced index {global_idx} not in test set, skipping")
+                forced_local_indices.append(global_idx)
         
         print(f"  Forced samples: {len(forced_local_indices)}")
         
-        # سپس نمونه‌های تصادفی را انتخاب کن (به جز forced)
+        # سپس نمونه‌های تصادفی را انتخاب کن
         random_selected = select_test_samples(
             args.save_dir, len(test_ds), n_per_group, args.seed
         )
         
-        # حذف تکراری‌ها (اگر forced در random باشد)
+        # حذف تکراری‌ها
         forced_set = set(forced_local_indices)
         random_selected = [(g, i) for g, i in random_selected if i not in forced_set]
         
@@ -142,19 +149,19 @@ def generate_visualizations(ensemble, test_loader, device, vis_dir, model_names,
         )
         print(f"  Total selected: {len(selected)} (all random)")
 
-    # ──────────────────────────────────────────────────────────────
+    # ═══════════════════════════════════════════════════════════════
     # تولید ویژوالایزیشن
-    # ──────────────────────────────────────────────────────────────
+    # ═══════════════════════════════════════════════════════════════
     log = []
     for group, i in selected:
         image, label = test_ds[i]
-        if hasattr(test_ds, 'indices'):   # TransformSubset
+        if hasattr(test_ds, 'indices'):
             path = test_ds.dataset.samples[test_ds.indices[i]][0]
-        else:                             # ImageFolder (wild)
+        else:
             path = test_ds.samples[i][0]
 
         x = image.unsqueeze(0).to(device)
-        img = image.permute(1, 2, 0).numpy()          # [0,1], not normalized
+        img = image.permute(1, 2, 0).numpy()
         img_u8 = np.round(img * 255).astype(np.uint8)
 
         with torch.no_grad():
