@@ -20,6 +20,7 @@ from old_dataset_utils import (
     create_dataloaders, get_sample_info
 )
 from visualization_utils import generate_visualizations
+from efficiency_utils import Stopwatch, summarize_training_times
 
 warnings.filterwarnings("ignore")
 
@@ -68,7 +69,7 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
     all_y_score = []
     all_y_pred = []
     all_model_weights = []
-    all_per_model_logits = []   # ===== MODIFIED: per-model logits برای error correlation =====
+    all_per_model_logits = []   # ===== per-model logits برای error correlation =====
 
     print(f"\nRunning Unified Final Evaluation on {num_samples} samples...")
 
@@ -91,8 +92,7 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             # پیش‌بینی مدل با دریافت جزئیات وزن‌ها
             output, final_weights, _, _ = model(image, return_details=True)
 
-            # ===== MODIFIED: per-model logits برای هر سه مدل (صرف‌نظر از activation) =====
-            # نیاز برای error correlation: هر سه مدل باید روی هر sample اجرا شوند
+            # ===== per-model logits برای هر سه مدل (صرف‌نظر از activation) =====
             per_model_logits_this = []
             for m_idx in range(model.num_models):
                 x_n = model.normalizations(image, m_idx)
@@ -102,7 +102,7 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
                         out_m = out_m[0]
                 per_model_logits_this.append(out_m.squeeze().item())
             all_per_model_logits.append(per_model_logits_this)
-            # ===== END MODIFIED =====
+            # ===== END =====
 
             # محاسبه احتمال (Score) و کلاس پیش‌بینی شده
             prob = torch.sigmoid(output.squeeze()).item()
@@ -326,7 +326,7 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
             f.write(f"{int(t)}\t{s:.6f}\t{int(p)}\n")
     print(f"ROC data saved (TXT):  {roc_txt_path}")
 
-    # ===== MODIFIED: ذخیره per-model logits برای error correlation =====
+    # ===== ذخیره per-model logits برای error correlation =====
     if len(all_per_model_logits) > 0:
         per_model_path = os.path.join(save_dir, "per_model_predictions.json")
         per_model_data = {
@@ -343,7 +343,7 @@ def final_evaluation_unified(model, test_loader, device, save_dir, model_names, 
         with open(per_model_path, 'w', encoding='utf-8') as f:
             json.dump(per_model_data, f, indent=2, ensure_ascii=False)
         print(f"✅ Per-model predictions saved: {per_model_path}")
-    # ===== END MODIFIED =====
+    # ===== END =====
 
     # ویژوالایزیشن
     vis_dir = os.path.join(save_dir, 'visualizations')
@@ -722,10 +722,9 @@ def main():
     parser.add_argument('--save_dir', type=str, default='./output')
     parser.add_argument('--seed', type=int, default=42)
 
-    # ===== MODIFIED: آرگومان جدید برای skip کردن training =====
+    # آرگومان جدید برای skip کردن training
     parser.add_argument('--skip_training', action='store_true',
                         help='Skip training and reuse saved best_hesitant_fuzzy.pt')
-    # ===== END MODIFIED =====
 
     # آرگومان‌های مدل
     parser.add_argument('--num_memberships', type=int, default=3)
@@ -745,7 +744,6 @@ def main():
 
     # تنظیم دستگاه تک‌GPU
     device = setup_device()
-    pipeline_sw = Stopwatch(device).start()
 
     print("="*70)
     print(f"OPTIMIZED FUZZY HESITANT ENSEMBLE TRAINING")
@@ -793,8 +791,6 @@ def main():
     print("INDIVIDUAL MODEL PERFORMANCE (Before Training)")
     print("="*70)
 
-
-
     individual_accs = []
     for i, model in enumerate(base_models):
         acc = evaluate_single_model_exact(model, test_loader, device,
@@ -807,7 +803,7 @@ def main():
     print(f"\nBest Single: Model {best_idx+1} ({MODEL_NAMES[best_idx]}) → {best_single:.2f}%")
     print("="*70)
 
-    # ===== MODIFIED: skip کردن training اگر فلگ ست شده =====
+    # skip کردن training اگر فلگ ست شده
     if not args.skip_training:
         best_val_acc, train_timing = train_hesitant_fuzzy(
             ensemble, train_loader, val_loader,
@@ -817,7 +813,6 @@ def main():
         print("\n⏭️  Skipping training (--skip_training flag set)")
         best_val_acc = 0.0
         train_timing = {'mean_epoch_time_s': 0.0}
-    # ===== END MODIFIED =====
 
     # لود بهترین مدل
     ckpt_path = os.path.join(args.save_dir, 'best_hesitant_fuzzy.pt')
@@ -830,13 +825,10 @@ def main():
     print("FINAL ENSEMBLE EVALUATION")
     print("="*70)
 
-
     # ارزیابی یکپارچه نهایی
-    eval_sw = Stopwatch(device).start()
     final_acc, y_true, y_scores = final_evaluation_unified(
         ensemble, test_loader, device, args.save_dir, MODEL_NAMES, args
     )
-    final_eval_time = eval_sw.stop()
 
     print("\n" + "="*70)
     print("FINAL COMPARISON")
