@@ -50,6 +50,7 @@ def setup_device():
 def final_evaluation_unified(model, test_loader, device, save_dir, model_names, args):
 
     model.eval()
+    os.makedirs(save_dir, exist_ok=True)
 
     test_dataset = test_loader.dataset          # این TransformSubset است
 
