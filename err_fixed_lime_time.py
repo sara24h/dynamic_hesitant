@@ -722,9 +722,12 @@ def main():
     parser.add_argument('--save_dir', type=str, default='./output')
     parser.add_argument('--seed', type=int, default=42)
 
-    # آرگومان جدید برای skip کردن training
+    # ===== MODIFIED: skip training + explicit checkpoint path =====
     parser.add_argument('--skip_training', action='store_true',
                         help='Skip training and reuse saved best_hesitant_fuzzy.pt')
+    parser.add_argument('--hesitant_ckpt', type=str, default=None,
+                        help='Explicit path to trained hesitant_fuzzy checkpoint (overrides save_dir lookup)')
+    # ===== END MODIFIED =====
 
     # آرگومان‌های مدل
     parser.add_argument('--num_memberships', type=int, default=3)
@@ -803,7 +806,7 @@ def main():
     print(f"\nBest Single: Model {best_idx+1} ({MODEL_NAMES[best_idx]}) → {best_single:.2f}%")
     print("="*70)
 
-    # skip کردن training اگر فلگ ست شده
+    # ===== MODIFIED: skip کردن training اگر فلگ ست شده =====
     if not args.skip_training:
         best_val_acc, train_timing = train_hesitant_fuzzy(
             ensemble, train_loader, val_loader,
@@ -813,13 +816,27 @@ def main():
         print("\n⏭️  Skipping training (--skip_training flag set)")
         best_val_acc = 0.0
         train_timing = {'mean_epoch_time_s': 0.0}
+    # ===== END MODIFIED =====
 
-    # لود بهترین مدل
-    ckpt_path = os.path.join(args.save_dir, 'best_hesitant_fuzzy.pt')
+    # ===== MODIFIED: load checkpoint با مسیر صریح + خطای واضح اگر نبود =====
+    if args.hesitant_ckpt is not None:
+        ckpt_path = args.hesitant_ckpt
+    else:
+        ckpt_path = os.path.join(args.save_dir, 'best_hesitant_fuzzy.pt')
+
     if os.path.exists(ckpt_path):
         ckpt = torch.load(ckpt_path, map_location=device)
         ensemble.hesitant_fuzzy.load_state_dict(ckpt['hesitant_state_dict'])
-        print("Best model loaded.\n")
+        print(f"✅ Best model loaded from: {ckpt_path}\n")
+    else:
+        if args.skip_training:
+            raise FileNotFoundError(
+                f"--skip_training was set but checkpoint not found: {ckpt_path}\n"
+                f"  -> Provide it via --hesitant_ckpt <path>\n"
+                f"  -> Or set --save_dir to the directory containing best_hesitant_fuzzy.pt"
+            )
+        print(f"⚠️  No checkpoint at {ckpt_path} (normal if training just ran and saved to save_dir)")
+    # ===== END MODIFIED =====
 
     print("\n" + "="*70)
     print("FINAL ENSEMBLE EVALUATION")
